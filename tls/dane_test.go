@@ -276,6 +276,22 @@ func TestDANEHappyPath(t *testing.T) {
 	}
 }
 
+func TestDANEClientNameLowercased(t *testing.T) {
+	cli, srv := daneConfigs(t)
+	srv.DANEClientAuth = true
+	cli.DANEClientName = "Dev1._Device.EXAMPLE.com"
+	var seen string
+	srv.VerifyConnection = func(cs ConnectionState) error { seen = cs.DANEClientName; return nil }
+	r := runDANE(t, cli, srv)
+	if r.serverErr != nil || r.clientErr != nil {
+		t.Fatalf("server %v, client %v", r.serverErr, r.clientErr)
+	}
+	const want = "dev1._device.example.com"
+	if seen != want || r.serverState.DANEClientName != want {
+		t.Fatalf("VerifyConnection saw %q, final state %q, want %q", seen, r.serverState.DANEClientName, want)
+	}
+}
+
 func TestDANEServerNotAdvertising(t *testing.T) {
 	cli, srv := daneConfigs(t)
 	cli.DANEClientName = "dev1._device.example.com"

@@ -42,11 +42,11 @@ type ServerOptions struct {
 }
 
 // AuthResult is the outcome of DANE client authentication on one
-// connection. ClientName is as sent by the client, so compare it ASCII
-// case-insensitively.
+// connection. ClientName is in lowercase, so applications can compare it
+// as an exact string.
 type AuthResult struct {
 	Authenticated bool
-	ClientName    string       // as sent; "" if none
+	ClientName    string       // lowercased; "" if none
 	Verify        *dane.Result // nil if verification never ran or dane.Verify returned no result (e.g. ErrNoChain)
 	RRset         *dane.RRset  // nil if lookup failed or never ran; shared, read-only
 	Cached        bool         // TLSA answer came from cache

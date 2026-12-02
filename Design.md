@@ -39,7 +39,9 @@ TLS client authentication with DANE. For installation and usage, see
 - The wire encoding in both messages is `opaque ClientName<0..2^8-1>`: a
   1-byte length, then the name.
 - The ClientName is the owner name of the client's TLSA records. The
-  server queries it exactly as sent and builds no name of its own. It
+  server uses it directly as the query name and builds no name of its
+  own. The fork lowercases it on receipt (draft §8.2), so every layer
+  above sees one canonical form. It
   then requires a DNSSEC-validated answer, and checks the client's
   certificate chain against the TLSA records (RFC 6698, RFC 7671).
 
@@ -174,7 +176,7 @@ Per-connection results:
   `GetConfigForClient`, the server fails closed rather than skipping
   DANE.
 - `AuthResult` carries:
-  - `Authenticated` and `ClientName` (as sent)
+  - `Authenticated` and `ClientName` (lowercased)
   - the `dane.Result` with per-record results
   - the `RRset`
   - `Cached`, `Reason` and `Err`

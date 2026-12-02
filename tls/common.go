@@ -323,7 +323,8 @@ type ConnectionState struct {
 	ECHAccepted bool
 
 	// DANEClientName is, on a TLS 1.3 server, the ClientName received in the
-	// client's dane_clientid extension, or "" if there was none. It is set
+	// client's dane_clientid extension, converted to lowercase (DNS names
+	// compare case-insensitively), or "" if there was none. It is set
 	// before VerifyConnection runs. It is unauthenticated until the caller
 	// has verified it. It is always "" on a client, on TLS 1.2, and on
 	// resumed connections.

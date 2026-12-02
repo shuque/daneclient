@@ -115,7 +115,9 @@ func (c *Conn) checkDANEClientCert(m *certificateMsgTLS13, advertised bool) erro
 		c.sendAlert(alertHandshakeFailure)
 		return errors.New("tls: dane_clientid ClientName is not a valid DNS name")
 	}
-	c.daneClientName = m.daneClientName
+	// DNS names compare case-insensitively, so expose one canonical form
+	// (draft 8.2). validClientName admits only ASCII, so this is an ASCII fold.
+	c.daneClientName = strings.ToLower(m.daneClientName)
 	return nil
 }
 
