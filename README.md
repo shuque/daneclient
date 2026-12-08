@@ -46,8 +46,8 @@ Scope and limits:
   DANE-TA.
 - Session resumption (draft section 8.3) is on in the server by default and
   off in the client unless asked for. The ClientName is bound to the session
-  ticket until the TLSA TTL, measured from authentication, runs out (capped
-  at 3600s). After that a full handshake and a full DANE check happen.
+  ticket until the TLSA cache entry expires (the remaining TTL from the
+  lookup, capped at 3600s). After that a full handshake and a full DANE check happen.
 - HTTP/1.1 only in the HTTP adapters.
 - Out of scope: raw public keys (RFC 7250) and DTLS.
 

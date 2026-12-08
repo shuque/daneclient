@@ -101,9 +101,9 @@ Expected: `TestLiveDANEEE` and `TestLiveDANETA` pass, with a logged
 "authenticated <name>". `TestLiveResumeEE` connects twice with one
 resuming client config and passes when the second connection resumes the
 first one's session and is reported as authenticated and resumed.
-`TestLiveWrongKey` presents the EE name with a
-fresh key and passes when the client sees TLS alert 40
-(handshake_failure). Without the variables you see SKIP lines and PASS.
+`TestLiveWrongKey` presents the EE name with a fresh key and passes when
+the client sees TLS alert 40 (handshake_failure). Without the variables
+you see SKIP lines and PASS.
 
 ## 4. Demo server and client
 
@@ -162,32 +162,6 @@ the wire either way.
 
 ### Scenarios
 
-0. **Session resumption** (draft section 8.3). Resumption is on in the
-   server by default (`-no-resume` turns it off). Run the client with
-   `-resume`, which makes the request twice on two TLS connections, the
-   second after closing the first:
-
-       daneclient -resume -cafile testcreds/server.crt -cert testcreds/ee/client.crt \
-         -key testcreds/ee/client.key -name dev1._device.huque.com https://localhost:8443/whoami
-
-   Expect `resumed: false` for the first connection and `resumed: true`
-   for the second, and both `200 OK`. In the second `/whoami`,
-   `"resumed": true`, `"reason": "resumed"`, `"authenticated": true`
-   and the same `client_name`, with a `session_deadline`. The server
-   log line for it ends `reason="resumed" resumed=true session_deadline=...`,
-   and `-v` shows no `step 1` to `step 5` lines and no TLSA query for it.
-   Without `-resume` the client keeps no session, so every connection is a
-   full handshake. With `-no-resume` on the server, the second connection
-   is `resumed: false` and authenticated by a fresh TLSA check.
-
-   The session deadline is the expiry of the TLSA cache entry, so the
-   remaining TLSA TTL (capped at 3600s) from the lookup. To see a ticket
-   expire, publish the TLSA record with a short TTL (say 60s), run the
-   client with `-resume`, wait out the TTL and run it again: the
-   second connection is then a full handshake (`resumed: false`) with a
-   new TLSA lookup. A third run within the TTL resumes again, and its
-   `session_deadline` is the new one.
-
 1. **Wrong key.** Generate a second identity for the same name, with
    `-out testcreds/ee2`, and do not publish its record. Connect with it. Expect
    alert 40 and `no matching tlsa` in the server log.
@@ -206,6 +180,37 @@ the wire either way.
    `-resolver` at an address with nothing listening.
 4. **Usages.** `-usages 2` accepts only DANE-TA records, so the EE
    identity should then fail with `no matching tlsa`.
+
+### Session resumption
+
+Resumption (draft section 8.3) is on in the server by default
+(`-no-resume` turns it off). The client resumes only with `-resume`,
+which makes the request twice on two TLS connections, closing the first
+before the second:
+
+    daneclient -resume -cafile testcreds/server.crt -cert testcreds/ee/client.crt \
+      -key testcreds/ee/client.key -name dev1._device.huque.com https://localhost:8443/whoami
+
+Expect `resumed: false` then `resumed: true`, and `200 OK` twice. In the
+second `/whoami`, `"resumed": true`, `"reason": "resumed"`,
+`"authenticated": true`, the same `client_name` and a `session_deadline`.
+The server log line for it ends `reason="resumed" resumed=true
+session_deadline=...`, and `-v` shows no `step 1` to `step 5` lines and
+no TLSA query for it. With `-no-resume` on the server, the second
+connection is `resumed: false`, authenticated by a fresh TLSA check.
+
+Resumption shows only within one `-resume` run. The client's session
+cache is in memory, so separate `daneclient` invocations never share a
+session, and each starts with a full handshake.
+
+The deadline that applies is the expiry of the TLSA cache entry: the
+remaining TLSA TTL from the lookup, capped at 3600s. The server's
+`/whoami` `session_deadline` and its log line show it. Expiry of the
+deadline, and the fallback to a full handshake with a new TLSA lookup,
+can't be shown with the demo client; the unit tests cover them:
+`TestServerResumeAfterDeadline` (daneauth) and the fork's tests of
+expired tickets, and `TestServerResumeCachedDeadline` for a deadline
+taken from a cached TLSA entry.
 
 ## Notes and limits
 

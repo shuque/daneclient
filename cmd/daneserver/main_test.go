@@ -219,11 +219,20 @@ func TestNewMuxResumed(t *testing.T) {
 func TestNewMuxResumedUnauthenticated(t *testing.T) {
 	addr, _, _ := startMux(t, daneauth.Optional)
 	c, closeIdle := resumingClient(&tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true})
-	for i := 0; i < 2; i++ {
-		if code, _ := getBody(t, c, "https://"+addr+"/private"); code != 403 {
-			t.Fatalf("request %d: /private = %d, want 403", i, code)
-		}
-		closeIdle()
+	if code, _ := getBody(t, c, "https://"+addr+"/private"); code != 403 {
+		t.Fatalf("first: /private = %d, want 403", code)
+	}
+	closeIdle()
+	code, body := getBody(t, c, "https://"+addr+"/whoami")
+	var w whoami
+	if code != 200 || json.Unmarshal([]byte(body), &w) != nil {
+		t.Fatalf("whoami = %d %s", code, body)
+	}
+	if !w.Resumed || w.Authenticated || w.Reason != "resumed, no dane_clientid" {
+		t.Fatalf("second whoami = %+v", w)
+	}
+	if code, _ := getBody(t, c, "https://"+addr+"/private"); code != 403 {
+		t.Fatalf("second: /private = %d, want 403", code)
 	}
 }
 
