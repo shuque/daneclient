@@ -309,7 +309,14 @@ To use the fork directly, without `daneauth`:
 
 - On the server, set `Config.DANEClientAuth` and read
   `ConnectionState().DANEClientName`.
-- On the client, set `Config.DANEClientName`.
+- On the server, set `Config.DANESessionDeadline` too if session
+  tickets are enabled. A server with `DANEClientAuth` issues no tickets
+  on connections with a ClientName unless this hook returns a deadline
+  in the future (draft section 8.3).
+- On the client, set `Config.DANEClientName`. A client that shares one
+  `ClientSessionCache` across configs with different `DANEClientName`
+  values may resume a session under the earlier identity, so use one
+  cache per ClientName. (`daneauth`'s `ClientOptions.Resume` does.)
 - To get the code of a TLS alert the peer sent, call
   `tls.RemoteAlert(err)`.
 

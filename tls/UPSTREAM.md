@@ -87,7 +87,10 @@ All recorded-transcript tests (`TestHandshakeClient*`,
 ## Departures
 
 Beyond the de-internalization above, all in TLS 1.3 except the VerifyConnection alert change, which applies to TLS 1.2 too. The code lives in
-`dane.go`; each upstream file has only small hooks.
+`dane.go`, with small hooks in the upstream files, except for session
+resumption: its logic is inline in `handshake_server_tls13.go`
+(`checkForResumption`, `sendSessionTicket`) and in `ticket.go` (the
+session state encoding).
 
 - Public API: `Config.DANEClientAuth`, `Config.DANEClientName`,
   `Config.DANESessionDeadline` (server hook),
@@ -147,7 +150,10 @@ Beyond the de-internalization above, all in TLS 1.3 except the VerifyConnection 
     connection with a ClientName the inherited deadline is used and the
     hook is not called, so chained tickets never extend it. The deadline is
     exposed as `ConnectionState.DANESessionDeadline` (set before
-    `WrapSession` is called, so it sees the final state).
+    `WrapSession` is called, so it sees the final state, and put back if
+    no ticket is sent, e.g. when `WrapSession` fails; over QUIC,
+    `SendSessionTicket` then returns the error with the connection still
+    up).
   - Lifetime: for a bound ticket, `ticket_lifetime = min(7 days, deadline -
     now)`, truncated to whole seconds; under one second, no ticket.
     Connections with no ClientName keep upstream's 7 days.

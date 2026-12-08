@@ -197,7 +197,9 @@ second `/whoami`, `"resumed": true`, `"reason": "resumed"`,
 The server log line for it ends `reason="resumed" resumed=true
 session_deadline=...`, and `-v` shows no `step 1` to `step 5` lines and
 no TLSA query for it. With `-no-resume` on the server, the second
-connection is `resumed: false`, authenticated by a fresh TLSA check.
+connection is `resumed: false` and goes through a full DANE check, but
+its TLSA answer comes from the server's cache: `"cached": true`, and no
+new TLSA query.
 
 Resumption shows only within one `-resume` run. The client's session
 cache is in memory, so separate `daneclient` invocations never share a

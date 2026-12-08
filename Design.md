@@ -82,8 +82,12 @@ reviewed apart from the mechanical ones:
    the internal imports. BoringCrypto support and the `//go:linkname`
    directives are removed. There are no feature changes, and the
    upstream tests pass.
-3. The `dane_clientid` feature. Most of it is in `tls/dane.go`, with
-   small hooks in the upstream files.
+3. The `dane_clientid` feature. The message encoding, name checks and
+   alert handling are in `tls/dane.go`, with small hooks in the
+   upstream files. Session resumption (draft §8.3) is mostly inline in
+   upstream code: `checkForResumption` and `sendSessionTicket` in
+   `tls/handshake_server_tls13.go`, and the session state encoding in
+   `tls/ticket.go`.
 
 [tls/UPSTREAM.md](tls/UPSTREAM.md) records the base version, every shim,
 the removed files, the tests that are skipped, and every deliberate
@@ -187,8 +191,11 @@ Per-connection results:
     `Reason` is `resumed`, or `resumed, no dane_clientid` for an
     unauthenticated client under `Optional`. A resumed connection is
     authenticated from the session: no allowlist check, no DNS query.
-  - `SessionDeadline`: for an authenticated connection, the time until
-    which a resumable session is honoured
+  - `SessionDeadline`: the deadline a session ticket from this
+    connection gets, if one is issued. On a full handshake it is the
+    TLSA answer's expiry, rounded down to the second; on a resumed
+    connection, the deadline inherited from the ticket. Zero otherwise,
+    including when resumption is disabled.
 
 TLSA cache (`cache.go`):
 - Entries are keyed on the query name, compared case-insensitively.
