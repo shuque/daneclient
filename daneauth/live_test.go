@@ -114,6 +114,37 @@ func TestLiveDANETA(t *testing.T) {
 	liveAuth(t, res, v[0], cert)
 }
 
+// TestLiveResumeEE connects twice with one resuming client config. The
+// second connection must resume the first one's session and be
+// authenticated from it, without a new TLSA lookup.
+func TestLiveResumeEE(t *testing.T) {
+	res := liveResolver(t)
+	v := liveEnv(t, "EE_NAME", "EE_CERT", "EE_KEY")
+	cert, err := tls.LoadX509KeyPair(v[1], v[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ClientConfig(ClientOptions{
+		Certificate: &cert, ClientName: v[0], ServerName: "server.example.net",
+		ServerAuth: ServerAuthInsecure, Resume: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := liveServer(t, res)
+	o := handshake(t, s, cfg)
+	first := wantOK(t, o)
+	if !first.Authenticated || first.Resumed || didResume(o) {
+		t.Fatalf("first: result = %+v, DidResume %v", first, didResume(o))
+	}
+	o = handshake(t, s, cfg)
+	second := wantOK(t, o)
+	if !didResume(o) || !second.Authenticated || !second.Resumed || second.ClientName != v[0] {
+		t.Fatalf("second: result = %+v, DidResume %v", second, didResume(o))
+	}
+	t.Logf("resumed %s (reason=%s, session deadline %v)", second.ClientName, second.Reason, second.SessionDeadline)
+}
+
 // TestLiveWrongKey presents the EE name with a freshly generated key,
 // which must not match the published record.
 func TestLiveWrongKey(t *testing.T) {

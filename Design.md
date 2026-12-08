@@ -95,7 +95,9 @@ Public API added by the fork:
 |---|---|---|
 | `Config.DANEClientAuth` | server | Adds an empty `dane_clientid` to the TLS 1.3 CertificateRequest when a client certificate is requested. |
 | `Config.DANEClientName` | client | The ClientName to send. It is sent only when the CertificateRequest advertised the extension and the client is sending a certificate. |
-| `ConnectionState.DANEClientName` | server | The ClientName received, or `""`. It is set before `VerifyConnection` runs. |
+| `ConnectionState.DANEClientName` | server | The ClientName received, or restored from the session on a resumed connection, or `""`. It is set before `VerifyConnection` runs. |
+| `Config.DANESessionDeadline` | server | Called when a ticket is issued on a full handshake with a ClientName. It returns the time until which the ticket may restore that ClientName. A nil hook, or a time that is not in the future, means no ticket. It is not called on a resumed connection. |
+| `ConnectionState.DANESessionDeadline` | server | The deadline bound to the session: the hook's value, rounded down to the second, or the one inherited on resumption. Zero if the connection has no bound session. |
 | `ConnectionState.DANEClientIDRequested` | client | Whether the server's CertificateRequest carried the extension. |
 | `RemoteAlert(err)` | both | Returns the code of a TLS alert received from the peer. |
 
@@ -136,7 +138,8 @@ ready-made configurations.
 **Server** (`NewServer`, in `server.go`). The base config sets:
 - `MinVersion` TLS 1.3
 - `DANEClientAuth`
-- `SessionTicketsDisabled`
+- session tickets, unless `ServerOptions.DisableResumption` is set. The
+  `DANESessionDeadline` hook gives each ticket its deadline.
 - `ClientAuth = RequestClientCert` under both policies
 
 `VerifyConnection` then runs the checks of draft section 8.2. The
@@ -180,6 +183,12 @@ Per-connection results:
   - the `dane.Result` with per-record results
   - the `RRset`
   - `Cached`, `Reason` and `Err`
+  - `Resumed`: the connection resumed a session (draft §8.3). Its
+    `Reason` is `resumed`, or `resumed, no dane_clientid` for an
+    unauthenticated client under `Optional`. A resumed connection is
+    authenticated from the session: no allowlist check, no DNS query.
+  - `SessionDeadline`: for an authenticated connection, the time until
+    which a resumable session is honoured
 
 TLSA cache (`cache.go`):
 - Entries are keyed on the query name, compared case-insensitively.
@@ -198,7 +207,9 @@ Allowlist (`allowlist.go`):
 
 **Client** (`ClientConfig`, in `client.go`):
 - It builds a TLS 1.3 config from a certificate, a key and a ClientName.
-- Session resumption is never enabled.
+- Session resumption is off unless `ClientOptions.Resume` is set. It
+  then installs a new session cache in each config, so configs don't
+  share sessions.
 - Server authentication is one of:
   - `ServerAuthPKIX`, the default
   - `ServerAuthDANE`: TLSA at `_port._tcp.ServerName`, with no PKIX
@@ -270,8 +281,14 @@ Important Details:
 - **`cmd/daneclient`** is an HTTPS client. It prints:
   - the TLS version and cipher suite
   - whether the server asked for `dane_clientid`
+  - whether the connection resumed a session
   - the server-authentication outcome
   - the HTTP response, or the TLS alert it received
+
+  With `-resume` it makes the request twice, on two connections, so the
+  second one resumes the first one's session. The server's `-no-resume`
+  turns resumption off. The server's per-connection log line and
+  `/whoami` show whether the connection resumed and until when.
 
 ## Repository layout
 
@@ -315,21 +332,27 @@ Important Details:
 - **The fork lives in this repository** as a subpackage, so the project
   is self-contained. It could move to its own module if other projects
   need it.
-- **Session resumption is disabled.** On a resumed TLS 1.3 handshake the
-  client sends no Certificate message, so no ClientName arrives. On such
-  a connection the fork reports `DANEClientName == ""` and
-  `DidResume == true`. The glue therefore disables session tickets on
-  the server, and leaves the client session cache unset.
-
-## Open questions
-
-- **Session resumption.** The draft doesn't say how resumption interacts
-  with `dane_clientid`. The options are:
-  - carry the authenticated ClientName in the session ticket
-  - re-check TLSA on resumption
-  - disallow resumption
-
-  The prototype will be revisited once the spec settles this.
+- **Session resumption follows draft §8.3.** On a resumed TLS 1.3
+  handshake the client sends no Certificate message, so no ClientName
+  arrives. So the fork binds the ClientName to the session:
+  - The ClientName and a deadline are stored in the server's session
+    state, only in tickets that are bound to a ClientName. Every other
+    ticket encodes exactly as upstream.
+  - The deadline comes from `Config.DANESessionDeadline`. `daneauth`
+    sets it to the expiry of the TLSA cache entry, the remaining TTL
+    capped at 3600s, so a ticket never outlives the DNS data that
+    authenticated it. The fork rounds it down to the second.
+  - `ticket_lifetime` is the smaller of 7 days and the time left to the
+    deadline. With no deadline in the future, no ticket is issued.
+  - A ticket at or past its deadline is declined, and the connection
+    does a full handshake with a new CertificateRequest.
+  - On resumption the fork restores `DANEClientName` and the deadline,
+    and does not call the hook. Tickets issued on a resumed connection
+    inherit the deadline, so chains of tickets never extend it.
+  - A resumed connection is not re-validated: there is no TLSA lookup,
+    no allowlist check and no proof of the private key.
+  - A client with no certificate under `Optional` may resume as an
+    unauthenticated client, and it gets no DANE identity from that.
 
 ## Known limitations
 
@@ -341,6 +364,13 @@ details.
   defaults always apply.
 - BoringCrypto and `crypto/tls/fipsonly` are not supported.
 - Under `GODEBUG=fips140=only`, the AES-GCM cipher suites panic.
+- There is no post-handshake authentication (draft §8.4).
+- Early data (0-RTT) works only over QUIC, as in upstream. There is none
+  over TCP.
+- An expired DANE-EE certificate makes a ticket unusable, because
+  upstream's check of the stored certificate's `NotAfter` still applies.
+  The connection falls back to a full handshake. RFC 7671 ignores
+  DANE-EE expiry, so this is conservative but harmless.
 
 ## Testing
 
@@ -355,6 +385,11 @@ details.
     - the allowlist rejecting a name with no DNS query sent
     - lookup timeouts
     - cache hits
+    - session resumption: authenticated and unauthenticated resumed
+      connections, the deadline from the TLSA cache expiry, tickets
+      declined after the deadline, and the demo programs resuming
+  - The fork's tests of resumption cover the session-state encoding,
+    ticket issue and lifetime, redemption, expiry and chained tickets.
 - **Live tests** (`daneauth/live_test.go`) use real published TLSA
   records and a real validating resolver.
   - They run only with `DANECLIENT_LIVE=1`, and then

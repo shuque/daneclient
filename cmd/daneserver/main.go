@@ -93,6 +93,7 @@ func run(args []string, stderr io.Writer) error {
 	resolver := fs.String("resolver", "", "DNS resolver host:port; must be DNSSEC-validating (answers need the AD bit); default from /etc/resolv.conf")
 	timeout := fs.Duration("timeout", 5*time.Second, "TLSA lookup timeout")
 	usages := fs.String("usages", "", "allowed certificate usages, comma list of 0-3; default all")
+	noResume := fs.Bool("no-resume", false, "send no session tickets, so every connection does a full handshake")
 	verbose := fs.Bool("v", false, "log each verification step")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -139,12 +140,13 @@ func run(args []string, stderr io.Writer) error {
 		}
 	}
 	opts := daneauth.ServerOptions{
-		Certificates:  []tls.Certificate{cert},
-		Resolver:      res,
-		Allowlist:     al,
-		Policy:        pol,
-		LookupTimeout: *timeout,
-		AllowedUsages: us,
+		Certificates:      []tls.Certificate{cert},
+		Resolver:          res,
+		Allowlist:         al,
+		Policy:            pol,
+		LookupTimeout:     *timeout,
+		AllowedUsages:     us,
+		DisableResumption: *noResume,
 	}
 	if *verbose {
 		opts.Logf = log.Printf
@@ -200,11 +202,14 @@ func (l *logListener) logHandshake(tc *tls.Conn) {
 		l.logf("conn %s handshake failed: %v", remote, err)
 		return
 	}
-	name, reason := "", "-"
+	name, reason, resumed, deadline := "", "-", false, ""
 	if r := daneauth.Result(tc); r != nil {
-		name, reason = r.ClientName, r.Reason
+		name, reason, resumed = r.ClientName, r.Reason, r.Resumed
+		if !r.SessionDeadline.IsZero() {
+			deadline = " session_deadline=" + r.SessionDeadline.UTC().Format(time.RFC3339)
+		}
 	}
-	l.logf("conn %s client_name=%q reason=%q", remote, name, reason)
+	l.logf("conn %s client_name=%q reason=%q resumed=%v%s", remote, name, reason, resumed, deadline)
 }
 
 type rrsetJSON struct {
@@ -222,13 +227,15 @@ type resultJSON struct {
 }
 
 type whoami struct {
-	Authenticated bool         `json:"authenticated"`
-	ClientName    string       `json:"client_name"`
-	Reason        string       `json:"reason"`
-	Cached        bool         `json:"cached"`
-	Error         string       `json:"error,omitempty"`
-	RRset         *rrsetJSON   `json:"rrset"`
-	Results       []resultJSON `json:"results"`
+	Authenticated   bool         `json:"authenticated"`
+	ClientName      string       `json:"client_name"`
+	Reason          string       `json:"reason"`
+	Cached          bool         `json:"cached"`
+	Resumed         bool         `json:"resumed"`
+	SessionDeadline string       `json:"session_deadline,omitempty"`
+	Error           string       `json:"error,omitempty"`
+	RRset           *rrsetJSON   `json:"rrset"`
+	Results         []resultJSON `json:"results"`
 }
 
 func makeWhoami(res *daneauth.AuthResult) whoami {
@@ -237,6 +244,10 @@ func makeWhoami(res *daneauth.AuthResult) whoami {
 		return w
 	}
 	w.Authenticated, w.ClientName, w.Reason, w.Cached = res.Authenticated, res.ClientName, res.Reason, res.Cached
+	w.Resumed = res.Resumed
+	if !res.SessionDeadline.IsZero() {
+		w.SessionDeadline = res.SessionDeadline.UTC().Format(time.RFC3339)
+	}
 	if res.Err != nil {
 		w.Error = res.Err.Error()
 	}

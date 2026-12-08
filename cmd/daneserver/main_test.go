@@ -171,6 +171,82 @@ func TestNewMuxUnauthenticated(t *testing.T) {
 	}
 }
 
+// resumingClient returns a client that resumes sessions, and a function
+// that closes its idle connections so the next request dials again.
+func resumingClient(cfg *tls.Config) (*http.Client, func()) {
+	cfg.ClientSessionCache = tls.NewLRUClientSessionCache(0)
+	c := daneauth.HTTPClient(cfg)
+	return c, c.Transport.(*http.Transport).CloseIdleConnections
+}
+
+func TestNewMuxResumed(t *testing.T) {
+	addr, ccert, _ := startMux(t, daneauth.Optional)
+	cfg, err := daneauth.ClientConfig(daneauth.ClientOptions{
+		Certificate: &ccert, ClientName: clientName, ServerName: "server.example.net",
+		ServerAuth: daneauth.ServerAuthInsecure, Resume: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, closeIdle := resumingClient(cfg)
+	whoamiOf := func() whoami {
+		t.Helper()
+		code, body := getBody(t, c, "https://"+addr+"/whoami")
+		var w whoami
+		if code != 200 || json.Unmarshal([]byte(body), &w) != nil {
+			t.Fatalf("whoami = %d %s", code, body)
+		}
+		return w
+	}
+	first := whoamiOf()
+	if first.Resumed || !first.Authenticated {
+		t.Fatalf("first whoami = %+v", first)
+	}
+	closeIdle()
+	second := whoamiOf()
+	if !second.Resumed || !second.Authenticated || second.ClientName != clientName || second.Reason != "resumed" {
+		t.Fatalf("second whoami = %+v", second)
+	}
+	if _, err := time.Parse(time.RFC3339, second.SessionDeadline); err != nil {
+		t.Fatalf("session_deadline = %q: %v", second.SessionDeadline, err)
+	}
+	if code, body := getBody(t, c, "https://"+addr+"/private"); code != 200 || !strings.Contains(body, clientName) {
+		t.Fatalf("/private = %d %q", code, body)
+	}
+}
+
+// An unauthenticated client that resumes is still unauthenticated.
+func TestNewMuxResumedUnauthenticated(t *testing.T) {
+	addr, _, _ := startMux(t, daneauth.Optional)
+	c, closeIdle := resumingClient(&tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true})
+	for i := 0; i < 2; i++ {
+		if code, _ := getBody(t, c, "https://"+addr+"/private"); code != 403 {
+			t.Fatalf("request %d: /private = %d, want 403", i, code)
+		}
+		closeIdle()
+	}
+}
+
+func TestLogListenerResumed(t *testing.T) {
+	addr, ccert, logs := startMux(t, daneauth.Required)
+	cfg, err := daneauth.ClientConfig(daneauth.ClientOptions{
+		Certificate: &ccert, ClientName: clientName, ServerName: "server.example.net",
+		ServerAuth: daneauth.ServerAuthInsecure, Resume: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, closeIdle := resumingClient(cfg)
+	for i := 0; i < 2; i++ {
+		if code, _ := getBody(t, c, "https://"+addr+"/"); code != 200 {
+			t.Fatalf("request %d: status %d", i, code)
+		}
+		closeIdle()
+	}
+	logs.waitLog(t, `reason="authenticated" resumed=false session_deadline=`)
+	logs.waitLog(t, `reason="resumed" resumed=true session_deadline=`)
+}
+
 func TestSplitList(t *testing.T) {
 	got := splitList([]string{"a.example, b.example ,,", " ", "c.example"})
 	want := []string{"a.example", "b.example", "c.example"}
@@ -226,6 +302,11 @@ func TestRunFlags(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "-allow") {
 			t.Errorf("-allow %q: err = %v", bad, err)
 		}
+	}
+	// -no-resume is a known flag: the error comes from the missing -cert.
+	var nb bytes.Buffer
+	if err := run([]string{"-no-resume"}, &nb); err == nil || !strings.Contains(err.Error(), "-cert and -key are required") {
+		t.Errorf("-no-resume: err = %v", err)
 	}
 	var errb bytes.Buffer
 	if err := run([]string{"-h"}, &errb); err != nil || !strings.Contains(errb.String(), "-listen") {

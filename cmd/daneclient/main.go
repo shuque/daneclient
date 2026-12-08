@@ -55,6 +55,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	name := fs.String("name", "", "DANE ClientName to send in dane_clientid (needs -cert)")
 	mode := fs.String("server-auth", "pkix", "how to authenticate the server: pkix|dane|insecure")
 	resolver := fs.String("resolver", "", "DNS resolver host:port for -server-auth dane; must be DNSSEC-validating (answers need the AD bit); default from /etc/resolv.conf")
+	resume := fs.Bool("resume", false, "enable TLS session resumption and make the request twice, on two connections")
 	cafile := fs.String("cafile", "", "PEM file of PKIX root CAs (default: system roots)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -70,7 +71,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	opts := daneauth.ClientOptions{ClientName: *name, ServerName: host, Port: port}
+	opts := daneauth.ClientOptions{ClientName: *name, ServerName: host, Port: port, Resume: *resume}
 	switch *mode {
 	case "pkix":
 		opts.ServerAuth = daneauth.ServerAuthPKIX
@@ -145,31 +146,47 @@ func run(args []string, stdout, stderr io.Writer) error {
 			fmt.Fprintf(stdout, "tls_version: %s\n", tls.VersionName(st.Version))
 			fmt.Fprintf(stdout, "cipher_suite: %s\n", tls.CipherSuiteName(st.CipherSuite))
 			fmt.Fprintf(stdout, "dane_clientid_requested: %v\n", st.DANEClientIDRequested)
+			fmt.Fprintf(stdout, "resumed: %v\n", st.DidResume)
 		}
 	}
 
-	resp, err := client.Get(u.String())
-	if err != nil {
+	// request makes one GET and prints the connection state and response.
+	request := func() error {
+		resp, err := client.Get(u.String())
+		if err != nil {
+			printState()
+			if a, ok := tls.RemoteAlert(err); ok {
+				fmt.Fprintf(stderr, "server sent TLS alert: %v\n", a)
+			}
+			return err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
 		printState()
-		if a, ok := tls.RemoteAlert(err); ok {
-			fmt.Fprintf(stderr, "server sent TLS alert: %v\n", a)
+		if err != nil {
+			if a, ok := tls.RemoteAlert(err); ok {
+				fmt.Fprintf(stderr, "server sent TLS alert: %v\n", a)
+			}
+			return err
 		}
+		if *mode == "insecure" {
+			fmt.Fprintln(stdout, "server_auth: insecure (not verified)")
+		} else {
+			fmt.Fprintf(stdout, "server_auth: %s ok\n", *mode)
+		}
+		fmt.Fprintf(stdout, "%s\n\n%s", resp.Status, body)
+		return nil
+	}
+
+	if err := request(); err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	printState()
-	if err != nil {
-		if a, ok := tls.RemoteAlert(err); ok {
-			fmt.Fprintf(stderr, "server sent TLS alert: %v\n", a)
-		}
-		return err
+	if *resume {
+		// Close the idle connection so that the second request makes a new
+		// TLS connection, which resumes the first one's session.
+		tr.CloseIdleConnections()
+		fmt.Fprintln(stdout, "\n--- second connection ---")
+		return request()
 	}
-	if *mode == "insecure" {
-		fmt.Fprintln(stdout, "server_auth: insecure (not verified)")
-	} else {
-		fmt.Fprintf(stdout, "server_auth: %s ok\n", *mode)
-	}
-	fmt.Fprintf(stdout, "%s\n\n%s", resp.Status, body)
 	return nil
 }

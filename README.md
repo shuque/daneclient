@@ -44,8 +44,10 @@ Scope and limits:
 - All four TLSA certificate usages are supported: DANE-EE (3), DANE-TA (2),
   PKIX-EE (1) and PKIX-TA (0). Interop testing so far uses DANE-EE and
   DANE-TA.
-- Session resumption is presently disabled, so every connection does a full
-  handshake and a full DANE check.
+- Session resumption (draft section 8.3) is on in the server by default and
+  off in the client unless asked for. The ClientName is bound to the session
+  ticket until the TLSA TTL, measured from authentication, runs out (capped
+  at 3600s). After that a full handshake and a full DANE check happen.
 - HTTP/1.1 only in the HTTP adapters.
 - Out of scope: raw public keys (RFC 7250) and DTLS.
 
@@ -185,6 +187,7 @@ resolver returns it with the `ad` flag set:
 | `-resolver` | `/etc/resolv.conf` | DNSSEC-validating resolver, as `host:port` |
 | `-timeout` | `5s` | TLSA lookup timeout |
 | `-usages` | all | allowed certificate usages, as a comma list of 0–3 |
+| `-no-resume` | off | send no session tickets, so every connection does a full handshake |
 | `-v` | off | log each verification step |
 
 The server logs one line per connection. A rejected handshake is logged
@@ -195,7 +198,8 @@ It serves three routes:
 
 - `/`: plain-text authentication status.
 - `/whoami`: JSON with the ClientName, the reason, whether the answer was
-  cached, the TLSA RRset, and the result for each record.
+  cached, whether it resumed a session (and until when), the TLSA RRset,
+  and the result for each record.
 - `/private`: returns 403 unless the client was authenticated by DANE.
 
 For a throwaway server certificate:
@@ -222,11 +226,13 @@ For a throwaway server certificate:
 | `-server-auth` | `pkix` | how to authenticate the server. `pkix`: CA roots. `dane`: TLSA at `_port._tcp.<host>`, with no PKIX fallback. `insecure`: no check. |
 | `-cafile` | system roots | PKIX root CAs for `-server-auth pkix` |
 | `-resolver` | `/etc/resolv.conf` | validating resolver for `-server-auth dane` |
+| `-resume` | off | enable session resumption and make the request twice, on two connections |
 
 The client prints:
 
 - the negotiated TLS version and cipher suite
 - whether the server asked for `dane_clientid`
+- whether the connection resumed a session
 - the server-authentication outcome
 - the HTTP status and body
 
@@ -309,9 +315,8 @@ To use the fork directly, without `daneauth`:
 
 ## Status
 
-The `dane_clientid` codepoint (63) is assigned by IANA. Open
-specification questions, such as how session resumption should interact
-with `dane_clientid`, are tracked by the draft authors.
+The `dane_clientid` codepoint (63) is assigned by IANA. Session
+resumption follows section 8.3 of the draft.
 
 ## License
 

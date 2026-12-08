@@ -98,7 +98,10 @@ tests from inside `daneauth/`, so relative paths resolve there.
     go test ./daneauth/ -run Live -v
 
 Expected: `TestLiveDANEEE` and `TestLiveDANETA` pass, with a logged
-"authenticated <name>". `TestLiveWrongKey` presents the EE name with a
+"authenticated <name>". `TestLiveResumeEE` connects twice with one
+resuming client config and passes when the second connection resumes the
+first one's session and is reported as authenticated and resumed.
+`TestLiveWrongKey` presents the EE name with a
 fresh key and passes when the client sees TLS alert 40
 (handshake_failure). Without the variables you see SKIP lines and PASS.
 
@@ -145,7 +148,8 @@ the wire either way.
   `/private` returns `hello, <name>`.
   With `-v` the server log has `step 1` to `step 5` lines per
   connection ending `authenticated by TLSA 3 1 1`, followed by
-  `conn ... client_name="..." reason="authenticated"`.
+  `conn ... client_name="..." reason="authenticated" resumed=false
+  session_deadline=...`.
 - Failure under the default `-policy required`: every DANE failure,
   including no certificate and no `dane_clientid`, aborts the handshake
   with alert 40. The client prints `server sent TLS alert: ...` and exits
@@ -157,6 +161,32 @@ the wire either way.
   on connect. That is normal.
 
 ### Scenarios
+
+0. **Session resumption** (draft section 8.3). Resumption is on in the
+   server by default (`-no-resume` turns it off). Run the client with
+   `-resume`, which makes the request twice on two TLS connections, the
+   second after closing the first:
+
+       daneclient -resume -cafile testcreds/server.crt -cert testcreds/ee/client.crt \
+         -key testcreds/ee/client.key -name dev1._device.huque.com https://localhost:8443/whoami
+
+   Expect `resumed: false` for the first connection and `resumed: true`
+   for the second, and both `200 OK`. In the second `/whoami`,
+   `"resumed": true`, `"reason": "resumed"`, `"authenticated": true`
+   and the same `client_name`, with a `session_deadline`. The server
+   log line for it ends `reason="resumed" resumed=true session_deadline=...`,
+   and `-v` shows no `step 1` to `step 5` lines and no TLSA query for it.
+   Without `-resume` the client keeps no session, so every connection is a
+   full handshake. With `-no-resume` on the server, the second connection
+   is `resumed: false` and authenticated by a fresh TLSA check.
+
+   The session deadline is the expiry of the TLSA cache entry, so the
+   remaining TLSA TTL (capped at 3600s) from the lookup. To see a ticket
+   expire, publish the TLSA record with a short TTL (say 60s), run the
+   client with `-resume`, wait out the TTL and run it again: the
+   second connection is then a full handshake (`resumed: false`) with a
+   new TLSA lookup. A third run within the TTL resumes again, and its
+   `session_deadline` is the new one.
 
 1. **Wrong key.** Generate a second identity for the same name, with
    `-out testcreds/ee2`, and do not publish its record. Connect with it. Expect
@@ -181,6 +211,9 @@ the wire either way.
 
 - HTTP/1.1 only. In handlers `r.TLS` is nil because of the TLS fork; use
   `daneauth.RequestResult(r)`.
-- Session tickets are disabled, so there is no resumption. A resumed
-  connection would carry no ClientName.
+- Session resumption is on by default in the server (`-no-resume`
+  disables it) and off in the client unless `-resume` is given. The
+  ClientName is bound to the ticket until the TLSA cache expiry. There is
+  no post-handshake authentication (draft section 8.4), and early data
+  works only over QUIC, as in upstream `crypto/tls`.
 - The server accepts TLS 1.3 only.
