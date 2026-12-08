@@ -2,6 +2,7 @@ package tls
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -707,6 +708,35 @@ func TestDANEBoundTicketWithoutDANEClientAuth(t *testing.T) {
 	r2 := daneRunOK(t, cli, srv, "second")
 	if r2.serverState.DidResume {
 		t.Fatal("DANE-bound ticket redeemed without DANEClientAuth")
+	}
+}
+
+// A ticket that WrapSession fails to wrap is never sent, so the connection
+// reports no deadline afterwards, though WrapSession itself saw it. Over
+// QUIC, SendSessionTicket returns the error and the connection stays up.
+func TestDANETicketWrapErrorQUIC(t *testing.T) {
+	cli, srv, now := daneResumeConfigs(t)
+	want := now.Add(time.Minute)
+	srv.DANESessionDeadline = func(ConnectionState) time.Time { return want }
+	errWrap := errors.New("wrap failed")
+	var wrapSaw time.Time
+	srv.WrapSession = func(cs ConnectionState, _ *SessionState) ([]byte, error) {
+		wrapSaw = cs.DANESessionDeadline
+		return nil, errWrap
+	}
+	qc := newTestQUICClient(t, &QUICConfig{TLSConfig: cli})
+	qc.conn.SetTransportParameters(nil)
+	qs := newTestQUICServer(t, &QUICConfig{TLSConfig: srv})
+	qs.conn.SetTransportParameters(nil)
+	if err := runTestQUICConnection(context.Background(), qc, qs, nil); !errors.Is(err, errWrap) {
+		t.Fatalf("got %v, want the WrapSession error", err)
+	}
+	cs := qs.conn.ConnectionState()
+	if cs.DANEClientName != cli.DANEClientName || !wrapSaw.Equal(want) {
+		t.Fatalf("name %q, WrapSession saw deadline %v; want %q, %v", cs.DANEClientName, wrapSaw, cli.DANEClientName, want)
+	}
+	if !cs.DANESessionDeadline.IsZero() {
+		t.Fatalf("deadline %v reported with no ticket sent", cs.DANESessionDeadline)
 	}
 }
 

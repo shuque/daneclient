@@ -1020,6 +1020,7 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 	// doesn't run past the deadline. With no usable deadline, no ticket.
 	lifetime := maxSessionTicketLifetime
 	var daneDeadline time.Time
+	ticketSent := false
 	if c.daneClientName != "" {
 		now := c.config.time()
 		if c.didResume {
@@ -1038,7 +1039,16 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 		if lifetime < time.Second {
 			return nil
 		}
+		// Set now, so WrapSession sees the final state, but undo it if
+		// no ticket goes out: over QUIC, SendSessionTicket returns the
+		// error and the connection stays up.
+		prevDeadline := c.daneDeadline
 		c.daneDeadline = daneDeadline
+		defer func() {
+			if !ticketSent {
+				c.daneDeadline = prevDeadline
+			}
+		}()
 	}
 
 	m := new(newSessionTicketMsgTLS13)
@@ -1088,6 +1098,7 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 	if _, err := c.writeHandshakeRecord(m, nil); err != nil {
 		return err
 	}
+	ticketSent = true
 
 	return nil
 }

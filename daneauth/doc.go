@@ -62,8 +62,9 @@
 //     dane_clientid").
 //   - Valid only for the TTL that remained on the TLSA RRset at
 //     authentication: the deadline is the TLSA cache expiry, now + min(TTL,
-//     3600s) for a fresh answer, or the entry's expiry on a cache hit
-//     (AuthResult.SessionDeadline). A TTL of 0 gives no ticket.
+//     3600s) for a fresh answer, or the entry's expiry on a cache hit,
+//     rounded down to the second (AuthResult.SessionDeadline). A TTL of 0
+//     gives no ticket.
 //   - ticket_lifetime set accordingly: the fork sends the time left until
 //     the deadline, capped at 7 days.
 //   - Not authenticated after that time; decline the PSK instead: the fork

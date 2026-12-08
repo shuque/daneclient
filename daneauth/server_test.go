@@ -420,6 +420,7 @@ func TestServerResume(t *testing.T) {
 	cert, rec := eeClient(t)
 	serveTLSA(dnsSrv, eeName, true, 0, rec)
 	clk := newFakeClock()
+	clk.Advance(500 * time.Millisecond) // the deadline is rounded down
 	s := newTestServer(t, dnsSrv, withClock(clk))
 	ccfg := resumingClient(eeName, cert)
 
@@ -428,7 +429,7 @@ func TestServerResume(t *testing.T) {
 	if !first.Authenticated || first.Resumed || didResume(o) {
 		t.Fatalf("first: result = %+v, DidResume %v", first, didResume(o))
 	}
-	if want := clk.Now().Add(300 * time.Second); !first.SessionDeadline.Equal(want) {
+	if want := clk.Now().Add(300 * time.Second).Truncate(time.Second); !first.SessionDeadline.Equal(want) {
 		t.Fatalf("first: SessionDeadline = %v, want %v", first.SessionDeadline, want)
 	}
 
@@ -441,8 +442,8 @@ func TestServerResume(t *testing.T) {
 	if !second.Authenticated || !second.Resumed || second.Reason != "resumed" || second.ClientName != eeName {
 		t.Fatalf("second: result = %+v", second)
 	}
-	if want := first.SessionDeadline.Truncate(time.Second); !second.SessionDeadline.Equal(want) {
-		t.Fatalf("second: SessionDeadline = %v, want %v", second.SessionDeadline, want)
+	if !second.SessionDeadline.Equal(first.SessionDeadline) {
+		t.Fatalf("second: SessionDeadline = %v, want %v", second.SessionDeadline, first.SessionDeadline)
 	}
 	if second.RRset != nil || second.Verify != nil || second.Cached {
 		t.Fatalf("second: lookup fields set on a resumed connection: %+v", second)
@@ -553,7 +554,7 @@ func TestServerDisableResumption(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		o := handshake(t, s, ccfg)
 		res := wantOK(t, o)
-		if !res.Authenticated || res.Resumed || didResume(o) {
+		if !res.Authenticated || res.Resumed || didResume(o) || !res.SessionDeadline.IsZero() {
 			t.Fatalf("connection %d: result = %+v, DidResume %v", i, res, didResume(o))
 		}
 	}
@@ -833,6 +834,28 @@ func TestTLSConfigDirect(t *testing.T) {
 		return tls.Server(c, cfg)
 	}
 	wantAlert(t, handshakeWith(t, stripped, clientConfig(eeName, cert)), 40)
+}
+
+// A connection that uses TLSConfig directly has nowhere to store its
+// result, so it gets no ticket bound to its ClientName: the next
+// connection is a full handshake.
+func TestTLSConfigDirectNoTicket(t *testing.T) {
+	dnsSrv := danetest.NewDNSServer(t)
+	cert, rec := eeClient(t)
+	serveTLSA(dnsSrv, eeName, true, 0, rec)
+	s := newTestServer(t, dnsSrv, nil)
+	cfg := s.TLSConfig() // one config, so both connections share ticket keys
+	direct := func(c net.Conn) *tls.Conn { return tls.Server(c, cfg) }
+	ccfg := resumingClient(eeName, cert)
+	for i := 0; i < 2; i++ {
+		o := handshakeWith(t, direct, ccfg)
+		if o.clientErr != nil || o.serverErr != nil {
+			t.Fatalf("connection %d: client %v; server %v", i, o.clientErr, o.serverErr)
+		}
+		if didResume(o) {
+			t.Fatalf("connection %d resumed", i)
+		}
+	}
 }
 
 func TestNewServerErrors(t *testing.T) {

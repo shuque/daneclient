@@ -65,10 +65,12 @@ type AuthResult struct {
 	// 8.3). It is then authenticated as the ClientName bound to the
 	// ticket, with no TLSA lookup: Verify and RRset are nil.
 	Resumed bool
-	// SessionDeadline is, for an authenticated connection, the time until
-	// which a session ticket may resume it as ClientName: the expiry of
-	// the TLSA answer on a full handshake, or the deadline inherited from
-	// the ticket on a resumed connection. It is zero otherwise.
+	// SessionDeadline is the deadline a session ticket from this
+	// connection gets, if one is issued: until then the ticket may resume
+	// it as ClientName. On a full handshake it is the expiry of the TLSA
+	// answer, rounded down to the second; on a resumed connection, the
+	// deadline inherited from the ticket. It is zero otherwise, including
+	// when DisableResumption is set.
 	SessionDeadline time.Time
 }
 
@@ -322,8 +324,13 @@ func (s *Server) verify(ctx context.Context, cs tls.ConnectionState) *AuthResult
 	}
 
 	// Step 5: authenticated. A session ticket may resume this identity
-	// until the TLSA answer expires (draft 8.3).
-	res.Authenticated, res.Reason, res.SessionDeadline = true, "authenticated", expires
+	// until the TLSA answer expires (draft 8.3). The deadline is rounded
+	// down to the second, as the fork does, so a resumed connection
+	// reports the same value.
+	res.Authenticated, res.Reason = true, "authenticated"
+	if !s.opts.DisableResumption {
+		res.SessionDeadline = time.Unix(expires.Unix(), 0)
+	}
 	m := vres.Matched.Record
 	s.logf("daneauth: client %q: step 5: authenticated by TLSA %d %d %d", name, m.Usage, m.Selector, m.MatchingType)
 	return res
