@@ -57,9 +57,11 @@ func cacheKey(qname string) string {
 	return strings.ToLower(strings.TrimSuffix(qname, ".")) + "."
 }
 
-// Lookup returns the RRset or error for qname, and whether it came from
-// the cache.
-func (c *tlsaCache) Lookup(ctx context.Context, qname string) (rrset *dane.RRset, cached bool, err error) {
+// Lookup returns the RRset or error for qname, when the answer expires,
+// and whether it came from the cache. On a hit, expires is the entry's
+// expiry; on a fresh answer, it is now + min(TTL, 3600s), which is now for
+// a TTL of 0 (not cached). It is zero when err != nil.
+func (c *tlsaCache) Lookup(ctx context.Context, qname string) (rrset *dane.RRset, expires time.Time, cached bool, err error) {
 	key := cacheKey(qname)
 	now := c.now()
 
@@ -67,7 +69,10 @@ func (c *tlsaCache) Lookup(ctx context.Context, qname string) (rrset *dane.RRset
 	if e, ok := c.entries[key]; ok {
 		if now.Before(e.expires) {
 			c.mu.Unlock()
-			return e.rrset, true, e.err
+			if e.err != nil {
+				return e.rrset, time.Time{}, true, e.err
+			}
+			return e.rrset, e.expires, true, nil
 		}
 		delete(c.entries, key)
 	}
@@ -91,10 +96,14 @@ func (c *tlsaCache) Lookup(ctx context.Context, qname string) (rrset *dane.RRset
 	if ttl > maxCacheTTL {
 		ttl = maxCacheTTL
 	}
+	expires = c.now().Add(ttl)
 	if ttl > 0 {
-		c.store(key, cacheEntry{rrset: rrset, err: err, expires: c.now().Add(ttl)})
+		c.store(key, cacheEntry{rrset: rrset, err: err, expires: expires})
 	}
-	return rrset, false, err
+	if err != nil {
+		return rrset, time.Time{}, false, err
+	}
+	return rrset, expires, false, nil
 }
 
 func (c *tlsaCache) store(key string, e cacheEntry) {

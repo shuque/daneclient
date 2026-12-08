@@ -52,11 +52,17 @@ func mustTLSA(t *testing.T, u dane.Usage, s dane.Selector, m dane.MatchingType, 
 	return rec
 }
 
-// serveTLSA publishes recs at owner on dns with the given AD bit.
+// serveTLSA publishes recs at owner on dns with the given AD bit and a
+// TTL of 300.
 func serveTLSA(dnsSrv *danetest.DNSServer, owner string, ad bool, delay time.Duration, recs ...dane.TLSA) {
+	serveTLSATTL(dnsSrv, owner, ad, delay, 300, recs...)
+}
+
+// serveTLSATTL is serveTLSA with the given TTL.
+func serveTLSATTL(dnsSrv *danetest.DNSServer, owner string, ad bool, delay time.Duration, ttl uint32, recs ...dane.TLSA) {
 	var rrs []dns.RR
 	for _, r := range recs {
-		rrs = append(rrs, tlsaRR(owner, r, 300))
+		rrs = append(rrs, tlsaRR(owner, r, ttl))
 	}
 	dnsSrv.Set(owner, dns.TypeTLSA, danetest.Answer{Rcode: dns.RcodeSuccess, AD: ad, Answer: rrs, Delay: delay})
 }
@@ -106,10 +112,17 @@ func clientConfig(name string, certs ...tls.Certificate) *tls.Config {
 	}
 }
 
-// eeClient returns a self-signed client cert and its "3 1 1" record.
+// eeClient returns a self-signed client cert for eeName and its "3 1 1"
+// record.
 func eeClient(t *testing.T) (tls.Certificate, dane.TLSA) {
 	t.Helper()
-	c, k := danetest.NewSelfSigned(t, danetest.CertOpts{DNSNames: []string{eeName}, ExtKeyUsage: clientAuthEKU})
+	return eeClientNamed(t, eeName)
+}
+
+// eeClientNamed is eeClient for name.
+func eeClientNamed(t *testing.T, name string) (tls.Certificate, dane.TLSA) {
+	t.Helper()
+	c, k := danetest.NewSelfSigned(t, danetest.CertOpts{DNSNames: []string{name}, ExtKeyUsage: clientAuthEKU})
 	return tlsCert(k, c), mustTLSA(t, dane.DANEEE, dane.SelectorSPKI, dane.MatchSHA256, c)
 }
 
@@ -385,24 +398,208 @@ func TestServerLookupFailures(t *testing.T) {
 	}
 }
 
-// Session tickets are disabled, so a second connection from a client with
-// a session cache does a full handshake and is authenticated again.
-func TestServerNoResumption(t *testing.T) {
+// withClock makes the server use clk for its TLSA cache and TLS stack.
+func withClock(clk *fakeClock) func(*ServerOptions) {
+	return func(o *ServerOptions) { o.now = clk.Now }
+}
+
+// resumingClient is clientConfig with its own session cache.
+func resumingClient(name string, certs ...tls.Certificate) *tls.Config {
+	ccfg := clientConfig(name, certs...)
+	ccfg.ClientSessionCache = tls.NewLRUClientSessionCache(0)
+	return ccfg
+}
+
+func didResume(o hsOutcome) bool { return o.serverConn.ConnectionState().DidResume }
+
+// A second connection resumes the first one's session (draft 8.3): it is
+// authenticated as the same ClientName with the same deadline, and makes
+// no DNS query.
+func TestServerResume(t *testing.T) {
 	dnsSrv := danetest.NewDNSServer(t)
 	cert, rec := eeClient(t)
 	serveTLSA(dnsSrv, eeName, true, 0, rec)
-	s := newTestServer(t, dnsSrv, nil)
-	ccfg := clientConfig(eeName, cert)
-	ccfg.ClientSessionCache = tls.NewLRUClientSessionCache(4)
+	clk := newFakeClock()
+	s := newTestServer(t, dnsSrv, withClock(clk))
+	ccfg := resumingClient(eeName, cert)
+
+	o := handshake(t, s, ccfg)
+	first := wantOK(t, o)
+	if !first.Authenticated || first.Resumed || didResume(o) {
+		t.Fatalf("first: result = %+v, DidResume %v", first, didResume(o))
+	}
+	if want := clk.Now().Add(300 * time.Second); !first.SessionDeadline.Equal(want) {
+		t.Fatalf("first: SessionDeadline = %v, want %v", first.SessionDeadline, want)
+	}
+
+	clk.Advance(10 * time.Second)
+	o = handshake(t, s, ccfg)
+	second := wantOK(t, o)
+	if !didResume(o) {
+		t.Fatal("second connection did not resume")
+	}
+	if !second.Authenticated || !second.Resumed || second.Reason != "resumed" || second.ClientName != eeName {
+		t.Fatalf("second: result = %+v", second)
+	}
+	if want := first.SessionDeadline.Truncate(time.Second); !second.SessionDeadline.Equal(want) {
+		t.Fatalf("second: SessionDeadline = %v, want %v", second.SessionDeadline, want)
+	}
+	if second.RRset != nil || second.Verify != nil || second.Cached {
+		t.Fatalf("second: lookup fields set on a resumed connection: %+v", second)
+	}
+	if n := dnsSrv.Queries(); n != 1 {
+		t.Fatalf("DNS queries = %d, want 1", n)
+	}
+}
+
+// A full handshake answered from the TLSA cache gets the cache entry's
+// expiry as its deadline, not now + TTL.
+func TestServerResumeCachedDeadline(t *testing.T) {
+	dnsSrv := danetest.NewDNSServer(t)
+	cert, rec := eeClient(t)
+	serveTLSA(dnsSrv, eeName, true, 0, rec)
+	clk := newFakeClock()
+	s := newTestServer(t, dnsSrv, withClock(clk))
+	want := clk.Now().Add(300 * time.Second)
+
+	first := wantOK(t, handshake(t, s, resumingClient(eeName, cert)))
+	if first.Cached || !first.SessionDeadline.Equal(want) {
+		t.Fatalf("first: result = %+v, want deadline %v", first, want)
+	}
+	clk.Advance(100 * time.Second)
+	ccfg := resumingClient(eeName, cert)
+	o := handshake(t, s, ccfg)
+	second := wantOK(t, o)
+	if didResume(o) || !second.Authenticated || !second.Cached || !second.SessionDeadline.Equal(want) {
+		t.Fatalf("second: result = %+v, DidResume %v; want cached, deadline %v", second, didResume(o), want)
+	}
+	o = handshake(t, s, ccfg)
+	third := wantOK(t, o)
+	if !didResume(o) || !third.Resumed || !third.SessionDeadline.Equal(want) {
+		t.Fatalf("third: result = %+v, DidResume %v; want resumed, deadline %v", third, didResume(o), want)
+	}
+	if n := dnsSrv.Queries(); n != 1 {
+		t.Fatalf("DNS queries = %d, want 1", n)
+	}
+}
+
+// Past the deadline, the ticket is declined and the client is fully
+// authenticated again, with a fresh TLSA lookup.
+func TestServerResumeAfterDeadline(t *testing.T) {
+	dnsSrv := danetest.NewDNSServer(t)
+	cert, rec := eeClient(t)
+	serveTLSATTL(dnsSrv, eeName, true, 0, 60, rec)
+	clk := newFakeClock()
+	s := newTestServer(t, dnsSrv, withClock(clk))
+	ccfg := resumingClient(eeName, cert)
+
+	wantOK(t, handshake(t, s, ccfg))
+	clk.Advance(61 * time.Second)
+	o := handshake(t, s, ccfg)
+	res := wantOK(t, o)
+	if didResume(o) || res.Resumed || !res.Authenticated || res.Reason != "authenticated" {
+		t.Fatalf("after deadline: result = %+v, DidResume %v", res, didResume(o))
+	}
+	if n := dnsSrv.Queries(); n != 2 {
+		t.Fatalf("DNS queries = %d, want 2", n)
+	}
+}
+
+// Under Optional, a client that sent a ClientName but was not
+// authenticated gets no ticket; a client with no certificate gets one and
+// resumes unauthenticated.
+func TestServerResumeOptionalUnauthenticated(t *testing.T) {
+	dnsSrv := danetest.NewDNSServer(t)
+	cert, _ := eeClient(t)
+	serveTLSA(dnsSrv, eeName, true, 0, otherKeyRecord(t))
+	clk := newFakeClock()
+	s := newTestServer(t, dnsSrv, func(o *ServerOptions) { optional(o); withClock(clk)(o) })
+
+	ccfg := resumingClient(eeName, cert)
 	for i := 0; i < 2; i++ {
 		o := handshake(t, s, ccfg)
 		res := wantOK(t, o)
-		if !res.Authenticated {
-			t.Fatalf("connection %d: result = %+v", i, res)
+		wantUnauth(t, res, "no matching tlsa")
+		if didResume(o) || res.Resumed || !res.SessionDeadline.IsZero() {
+			t.Fatalf("no-match connection %d: result = %+v, DidResume %v", i, res, didResume(o))
 		}
-		if o.serverConn.ConnectionState().DidResume {
-			t.Fatalf("connection %d resumed", i)
+	}
+
+	ccfg = resumingClient("")
+	o := handshake(t, s, ccfg)
+	wantUnauth(t, wantOK(t, o), "no dane_clientid")
+	o = handshake(t, s, ccfg)
+	res := wantOK(t, o)
+	if !didResume(o) || !res.Resumed {
+		t.Fatalf("no-cert second connection: result = %+v, DidResume %v", res, didResume(o))
+	}
+	wantUnauth(t, res, "resumed, no dane_clientid")
+	if res.ClientName != "" || !res.SessionDeadline.IsZero() {
+		t.Fatalf("no-cert resumed result = %+v", res)
+	}
+}
+
+// DisableResumption sends no tickets, so every connection is a full
+// handshake.
+func TestServerDisableResumption(t *testing.T) {
+	dnsSrv := danetest.NewDNSServer(t)
+	cert, rec := eeClient(t)
+	serveTLSA(dnsSrv, eeName, true, 0, rec)
+	s := newTestServer(t, dnsSrv, func(o *ServerOptions) { o.DisableResumption = true })
+	if !s.TLSConfig().SessionTicketsDisabled {
+		t.Fatal("SessionTicketsDisabled is false")
+	}
+	ccfg := resumingClient(eeName, cert)
+	for i := 0; i < 2; i++ {
+		o := handshake(t, s, ccfg)
+		res := wantOK(t, o)
+		if !res.Authenticated || res.Resumed || didResume(o) {
+			t.Fatalf("connection %d: result = %+v, DidResume %v", i, res, didResume(o))
 		}
+	}
+}
+
+// Two clients with different ClientNames each resume as themselves.
+func TestServerResumeTwoClients(t *testing.T) {
+	const otherName = "dev2._device.example.com"
+	dnsSrv := danetest.NewDNSServer(t)
+	cert1, rec1 := eeClient(t)
+	cert2, rec2 := eeClientNamed(t, otherName)
+	serveTLSA(dnsSrv, eeName, true, 0, rec1)
+	serveTLSA(dnsSrv, otherName, true, 0, rec2)
+	s := newTestServer(t, dnsSrv, withClock(newFakeClock()))
+
+	c1, c2 := resumingClient(eeName, cert1), resumingClient(otherName, cert2)
+	wantOK(t, handshake(t, s, c1))
+	wantOK(t, handshake(t, s, c2))
+	for _, c := range []struct {
+		name string
+		cfg  *tls.Config
+	}{{otherName, c2}, {eeName, c1}} {
+		o := handshake(t, s, c.cfg)
+		res := wantOK(t, o)
+		if !didResume(o) || !res.Resumed || !res.Authenticated || res.ClientName != c.name {
+			t.Fatalf("%s: result = %+v, DidResume %v", c.name, res, didResume(o))
+		}
+	}
+}
+
+// A TLSA TTL of 0 authenticates the client but gives no ticket.
+func TestServerResumeTTLZero(t *testing.T) {
+	dnsSrv := danetest.NewDNSServer(t)
+	cert, rec := eeClient(t)
+	serveTLSATTL(dnsSrv, eeName, true, 0, 0, rec)
+	s := newTestServer(t, dnsSrv, withClock(newFakeClock()))
+	ccfg := resumingClient(eeName, cert)
+	for i := 0; i < 2; i++ {
+		o := handshake(t, s, ccfg)
+		res := wantOK(t, o)
+		if !res.Authenticated || res.Resumed || didResume(o) {
+			t.Fatalf("connection %d: result = %+v, DidResume %v", i, res, didResume(o))
+		}
+	}
+	if n := dnsSrv.Queries(); n != 2 {
+		t.Fatalf("DNS queries = %d, want 2", n)
 	}
 }
 
@@ -590,7 +787,7 @@ func TestServerConfigInvariants(t *testing.T) {
 	for _, p := range []Policy{Required, Optional} {
 		s := newTestServer(t, dnsSrv, func(o *ServerOptions) { o.Policy = p })
 		cfg := s.TLSConfig()
-		if cfg.MinVersion != tls.VersionTLS13 || !cfg.SessionTicketsDisabled || !cfg.DANEClientAuth {
+		if cfg.MinVersion != tls.VersionTLS13 || cfg.SessionTicketsDisabled || !cfg.DANEClientAuth {
 			t.Fatalf("policy %d: MinVersion %x, SessionTicketsDisabled %v, DANEClientAuth %v",
 				p, cfg.MinVersion, cfg.SessionTicketsDisabled, cfg.DANEClientAuth)
 		}

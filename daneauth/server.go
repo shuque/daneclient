@@ -39,6 +39,14 @@ type ServerOptions struct {
 	AllowedUsages []dane.Usage                     // nil = all
 	Roots         *x509.CertPool                   // for PKIX-TA/EE; nil = system
 	Logf          func(format string, args ...any) // nil = no logging
+
+	// DisableResumption sends no session tickets. By default the server
+	// issues tickets, and a ticket from an authenticated connection is
+	// bound to its ClientName until the TLSA answer expires (draft
+	// section 8.3).
+	DisableResumption bool
+
+	now func() time.Time // test clock for the TLSA cache and TLS stack; nil = time.Now
 }
 
 // AuthResult is the outcome of DANE client authentication on one
@@ -52,6 +60,16 @@ type AuthResult struct {
 	Cached        bool         // TLSA answer came from cache
 	Reason        string       // short, stable reason
 	Err           error
+
+	// Resumed is set if the connection resumed a session (draft section
+	// 8.3). It is then authenticated as the ClientName bound to the
+	// ticket, with no TLSA lookup: Verify and RRset are nil.
+	Resumed bool
+	// SessionDeadline is, for an authenticated connection, the time until
+	// which a session ticket may resume it as ClientName: the expiry of
+	// the TLSA answer on a full handshake, or the deadline inherited from
+	// the ticket on a resumed connection. It is zero otherwise.
+	SessionDeadline time.Time
 }
 
 // Server authenticates TLS clients by DANE (draft-ietf-dance-client-auth
@@ -77,11 +95,15 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	if opts.LookupTimeout <= 0 {
 		opts.LookupTimeout = defaultLookupTimeout
 	}
-	s := &Server{opts: opts, cache: newTLSACache(opts.Resolver.LookupTLSA, 0, nil)}
+	s := &Server{opts: opts, cache: newTLSACache(opts.Resolver.LookupTLSA, 0, opts.now)}
 	s.base = &tls.Config{
-		Certificates:           opts.Certificates,
-		MinVersion:             tls.VersionTLS13,
-		SessionTicketsDisabled: true, // a resumed connection carries no ClientName
+		Certificates: opts.Certificates,
+		MinVersion:   tls.VersionTLS13,
+		Time:         opts.now,
+		// Tickets on a DANE connection get the deadline that
+		// configForClient's DANESessionDeadline hook supplies; with no
+		// hook (a caller removed GetConfigForClient), no ticket is issued.
+		SessionTicketsDisabled: opts.DisableResumption,
 		DANEClientAuth:         true,
 		// Request, not require, a certificate under both policies, so
 		// that a client sending none reaches VerifyConnection step 1 and
@@ -103,7 +125,8 @@ func NewServer(opts ServerOptions) (*Server, error) {
 // enforced on any connection that uses it; but Result works only for
 // connections made by Server or NewListener: a connection that uses the
 // config directly gets Result == nil, so under Optional it cannot be told
-// apart from an unauthenticated one. Use Server or NewListener.
+// apart from an unauthenticated one, and it gets no session ticket bound
+// to a ClientName. Use Server or NewListener.
 // GetConfigForClient must not
 // be replaced or removed: the copy's own VerifyConnection rejects every
 // connection. Other changes to the copy are not seen by
@@ -181,6 +204,20 @@ func (s *Server) configForClient(hello *tls.ClientHelloInfo) (*tls.Config, error
 		}
 		return failError(res, alertHandshakeFailure)
 	}
+	// A ticket binds the ClientName until SessionDeadline, and only for an
+	// authenticated connection (draft 8.3). The fork calls this after
+	// VerifyConnection and CertificateVerify, before HandshakeComplete is
+	// set, so it reads the stored result rather than Result. A zero time
+	// means no ticket.
+	cfg.DANESessionDeadline = func(tls.ConnectionState) time.Time {
+		if rc == nil {
+			return time.Time{}
+		}
+		if res := rc.res.Load(); res != nil && res.Authenticated {
+			return res.SessionDeadline
+		}
+		return time.Time{}
+	}
 	return cfg, nil
 }
 
@@ -226,6 +263,20 @@ func (s *Server) verify(ctx context.Context, cs tls.ConnectionState) *AuthResult
 	name := cs.DANEClientName
 	res := &AuthResult{ClientName: name}
 
+	// A resumed connection is authenticated as the ClientName bound to the
+	// ticket, until the deadline the fork enforces (draft 8.3). The
+	// allowlist is fixed for the life of the Server, so it is not checked
+	// again, and there is no TLSA lookup.
+	if cs.DidResume {
+		res.Resumed = true
+		if name == "" {
+			return s.fail(res, 1, "resumed, no dane_clientid", nil)
+		}
+		res.Authenticated, res.Reason, res.SessionDeadline = true, "resumed", cs.DANESessionDeadline
+		s.logf("daneauth: client %q: resumed, authenticated until %s", name, cs.DANESessionDeadline.UTC().Format(time.RFC3339))
+		return res
+	}
+
 	// Step 1: the client must have sent dane_clientid.
 	if name == "" {
 		return s.fail(res, 1, "no dane_clientid", nil)
@@ -240,7 +291,7 @@ func (s *Server) verify(ctx context.Context, cs tls.ConnectionState) *AuthResult
 
 	// Step 3: DNSSEC-validated TLSA lookup at the ClientName, bounded and cached.
 	lctx, cancel := context.WithTimeout(ctx, s.opts.LookupTimeout)
-	rrset, cached, err := s.cache.Lookup(lctx, name)
+	rrset, expires, cached, err := s.cache.Lookup(lctx, name)
 	cancel()
 	res.Cached = cached
 	if err != nil {
@@ -270,8 +321,9 @@ func (s *Server) verify(ctx context.Context, cs tls.ConnectionState) *AuthResult
 		return s.fail(res, 4, reason, err)
 	}
 
-	// Step 5: authenticated.
-	res.Authenticated, res.Reason = true, "authenticated"
+	// Step 5: authenticated. A session ticket may resume this identity
+	// until the TLSA answer expires (draft 8.3).
+	res.Authenticated, res.Reason, res.SessionDeadline = true, "authenticated", expires
 	m := vres.Matched.Record
 	s.logf("daneauth: client %q: step 5: authenticated by TLSA %d %d %d", name, m.Usage, m.Selector, m.MatchingType)
 	return res

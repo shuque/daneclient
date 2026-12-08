@@ -35,20 +35,28 @@ type ClientOptions struct {
 	Port        int            // for DANE server auth: _port._tcp.ServerName; 0 = 443
 	Resolver    *dane.Resolver // required for ServerAuthDANE
 	Roots       *x509.CertPool // PKIX roots; nil = system
+	Resume      bool           // keep session tickets and resume with them
 }
 
 const serverLookupTimeout = 5 * time.Second
 
 // ClientConfig returns a TLS client config for DANE client authentication.
-// Session resumption is never enabled (ClientSessionCache is nil).
+// Session resumption is off unless opts.Resume is set, in which case the
+// config gets its own ClientSessionCache. Each config has one ClientName,
+// so a ticket is never resumed under a different identity. On a resumed
+// connection the client sends no Certificate, and the server treats it
+// as authenticated as the ClientName of the original connection (draft
+// section 8.3).
 func ClientConfig(opts ClientOptions) (*tls.Config, error) {
 	if opts.ClientName != "" && opts.Certificate == nil {
 		return nil, errors.New("daneauth: ClientName is set but Certificate is nil")
 	}
 	cfg := &tls.Config{
-		ServerName:         opts.ServerName,
-		DANEClientName:     opts.ClientName,
-		ClientSessionCache: nil,
+		ServerName:     opts.ServerName,
+		DANEClientName: opts.ClientName,
+	}
+	if opts.Resume {
+		cfg.ClientSessionCache = tls.NewLRUClientSessionCache(0)
 	}
 	if opts.Certificate != nil {
 		cfg.Certificates = []tls.Certificate{*opts.Certificate}

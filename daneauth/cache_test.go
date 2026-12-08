@@ -42,16 +42,16 @@ func TestCachePositive(t *testing.T) {
 	clk := newFakeClock()
 	rr := &dane.RRset{Qname: "a.example.", TTL: 60}
 	c := newTLSACache(countingLookup(&n, rr, nil), 0, clk.Now)
-	got, cached, err := c.Lookup(context.Background(), "a.example.")
+	got, _, cached, err := c.Lookup(context.Background(), "a.example.")
 	if err != nil || cached || got != rr {
 		t.Fatalf("first: %v %v %v", got, cached, err)
 	}
-	got, cached, err = c.Lookup(context.Background(), "a.example.")
+	got, _, cached, err = c.Lookup(context.Background(), "a.example.")
 	if err != nil || !cached || got != rr || n.Load() != 1 {
 		t.Fatalf("second: %v %v %v calls=%d", got, cached, err, n.Load())
 	}
 	clk.Advance(61 * time.Second)
-	if _, cached, _ = c.Lookup(context.Background(), "a.example."); cached || n.Load() != 2 {
+	if _, _, cached, _ = c.Lookup(context.Background(), "a.example."); cached || n.Load() != 2 {
 		t.Fatalf("after expiry: cached=%v calls=%d", cached, n.Load())
 	}
 }
@@ -62,7 +62,7 @@ func TestCacheNegative(t *testing.T) {
 	le := &dane.LookupError{Qname: "a.example.", Err: dane.ErrNoData, NegTTL: 10}
 	c := newTLSACache(countingLookup(&n, nil, le), 0, clk.Now)
 	c.Lookup(context.Background(), "a.example.")
-	_, cached, err := c.Lookup(context.Background(), "a.example.")
+	_, _, cached, err := c.Lookup(context.Background(), "a.example.")
 	if !cached || err != error(le) || !errors.Is(err, dane.ErrNoData) || n.Load() != 1 {
 		t.Fatalf("cached=%v err=%v calls=%d", cached, err, n.Load())
 	}
@@ -81,10 +81,10 @@ func TestCacheNXDOMAIN(t *testing.T) {
 	var n atomic.Int32
 	le := &dane.LookupError{Qname: "a.example.", Err: dane.ErrNXDOMAIN, NegTTL: 10}
 	c := newTLSACache(countingLookup(&n, nil, le), 0, newFakeClock().Now)
-	if _, cached, err := c.Lookup(context.Background(), "a.example."); cached || !errors.Is(err, dane.ErrNXDOMAIN) {
+	if _, _, cached, err := c.Lookup(context.Background(), "a.example."); cached || !errors.Is(err, dane.ErrNXDOMAIN) {
 		t.Fatalf("first: cached=%v err=%v", cached, err)
 	}
-	_, cached, err := c.Lookup(context.Background(), "a.example.")
+	_, _, cached, err := c.Lookup(context.Background(), "a.example.")
 	if !cached || !errors.Is(err, dane.ErrNXDOMAIN) || n.Load() != 1 {
 		t.Fatalf("second: cached=%v err=%v calls=%d", cached, err, n.Load())
 	}
@@ -97,11 +97,11 @@ func TestCacheNegativeCap(t *testing.T) {
 	c := newTLSACache(countingLookup(&n, nil, le), 0, clk.Now)
 	c.Lookup(context.Background(), "a.example.")
 	clk.Advance(3599 * time.Second)
-	if _, cached, _ := c.Lookup(context.Background(), "a.example."); !cached {
+	if _, _, cached, _ := c.Lookup(context.Background(), "a.example."); !cached {
 		t.Fatal("want cached at 3599s")
 	}
 	clk.Advance(2 * time.Second)
-	if _, cached, _ := c.Lookup(context.Background(), "a.example."); cached || n.Load() != 2 {
+	if _, _, cached, _ := c.Lookup(context.Background(), "a.example."); cached || n.Load() != 2 {
 		t.Fatalf("want expired at 3601s (cap 3600); calls=%d", n.Load())
 	}
 }
@@ -113,11 +113,11 @@ func TestCacheNegativeDefault(t *testing.T) {
 	c := newTLSACache(countingLookup(&n, nil, le), 0, clk.Now)
 	c.Lookup(context.Background(), "a.example.")
 	clk.Advance(29 * time.Second)
-	if _, cached, _ := c.Lookup(context.Background(), "a.example."); !cached {
+	if _, _, cached, _ := c.Lookup(context.Background(), "a.example."); !cached {
 		t.Fatal("want cached at 29s")
 	}
 	clk.Advance(2 * time.Second)
-	if _, cached, _ := c.Lookup(context.Background(), "a.example."); cached || n.Load() != 2 {
+	if _, _, cached, _ := c.Lookup(context.Background(), "a.example."); cached || n.Load() != 2 {
 		t.Fatalf("want expired at 31s; calls=%d", n.Load())
 	}
 }
@@ -127,10 +127,10 @@ func TestCacheNoCacheServFail(t *testing.T) {
 		var n atomic.Int32
 		le := &dane.LookupError{Qname: "a.example.", Err: sentinel, NegTTL: 10}
 		c := newTLSACache(countingLookup(&n, nil, le), 0, nil)
-		if _, cached, err := c.Lookup(context.Background(), "a.example."); cached || !errors.Is(err, sentinel) {
+		if _, _, cached, err := c.Lookup(context.Background(), "a.example."); cached || !errors.Is(err, sentinel) {
 			t.Fatalf("%v: first: cached=%v err=%v", sentinel, cached, err)
 		}
-		_, cached, err := c.Lookup(context.Background(), "a.example.")
+		_, _, cached, err := c.Lookup(context.Background(), "a.example.")
 		if cached || !errors.Is(err, sentinel) || n.Load() != 2 {
 			t.Fatalf("%v: cached=%v calls=%d", sentinel, cached, n.Load())
 		}
@@ -160,7 +160,7 @@ func TestCacheCaseInsensitive(t *testing.T) {
 	var n atomic.Int32
 	c := newTLSACache(countingLookup(&n, &dane.RRset{TTL: 60}, nil), 0, nil)
 	c.Lookup(context.Background(), "A.Example.")
-	_, cached, _ := c.Lookup(context.Background(), "a.example")
+	_, _, cached, _ := c.Lookup(context.Background(), "a.example")
 	if !cached || n.Load() != 1 {
 		t.Fatalf("cached=%v calls=%d", cached, n.Load())
 	}
@@ -190,10 +190,48 @@ func TestCacheConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, _, err := c.Lookup(context.Background(), "a.example."); err != nil {
+			if _, _, _, err := c.Lookup(context.Background(), "a.example."); err != nil {
 				t.Error(err)
 			}
 		}()
 	}
 	wg.Wait()
+}
+
+// Lookup returns the entry's expiry: now + min(TTL, 3600s) for a fresh
+// answer, the original expiry on a hit, and zero on an error.
+func TestCacheExpires(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	var n atomic.Int32
+
+	c := newTLSACache(countingLookup(&n, &dane.RRset{TTL: 120}, nil), 0, clk.Now)
+	want := clk.Now().Add(120 * time.Second)
+	if _, exp, cached, err := c.Lookup(ctx, "a.example."); err != nil || cached || !exp.Equal(want) {
+		t.Fatalf("fresh: expires %v, cached %v, err %v; want %v", exp, cached, err, want)
+	}
+	clk.Advance(30 * time.Second)
+	if _, exp, cached, err := c.Lookup(ctx, "a.example."); err != nil || !cached || !exp.Equal(want) {
+		t.Fatalf("hit: expires %v, cached %v, err %v; want %v", exp, cached, err, want)
+	}
+
+	c = newTLSACache(countingLookup(&n, &dane.RRset{TTL: 86400}, nil), 0, clk.Now)
+	if _, exp, _, _ := c.Lookup(ctx, "big.example."); !exp.Equal(clk.Now().Add(3600 * time.Second)) {
+		t.Fatalf("TTL 86400: expires %v, want now+3600s", exp)
+	}
+
+	c = newTLSACache(countingLookup(&n, &dane.RRset{TTL: 0}, nil), 0, clk.Now)
+	if _, exp, _, _ := c.Lookup(ctx, "z.example."); !exp.Equal(clk.Now()) {
+		t.Fatalf("TTL 0: expires %v, want now %v", exp, clk.Now())
+	}
+
+	for _, sentinel := range []error{dane.ErrNoData, dane.ErrServFail} {
+		le := &dane.LookupError{Qname: "e.example.", Err: sentinel, NegTTL: 10}
+		c = newTLSACache(countingLookup(&n, nil, le), 0, clk.Now)
+		for i := 0; i < 2; i++ { // the second NoData lookup is a cache hit
+			if _, exp, _, err := c.Lookup(ctx, "e.example."); err == nil || !exp.IsZero() {
+				t.Fatalf("%v lookup %d: expires %v, err %v; want zero time", sentinel, i, exp, err)
+			}
+		}
+	}
 }

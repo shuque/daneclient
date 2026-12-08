@@ -118,3 +118,31 @@ func TestClientDANEServerAuth(t *testing.T) {
 		t.Logf("error: %v", err)
 	})
 }
+
+// Resume installs a fresh session cache per config; the default has none.
+func TestClientConfigResume(t *testing.T) {
+	cert, _ := eeClient(t)
+	opts := ClientOptions{Certificate: &cert, ClientName: eeName, ServerName: "server.example.net", ServerAuth: ServerAuthInsecure}
+	cfg, err := ClientConfig(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ClientSessionCache != nil {
+		t.Fatal("default: ClientSessionCache is set")
+	}
+	opts.Resume = true
+	a, err := ClientConfig(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := ClientConfig(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.ClientSessionCache == nil || b.ClientSessionCache == nil {
+		t.Fatal("Resume: ClientSessionCache is nil")
+	}
+	if a.ClientSessionCache == b.ClientSessionCache {
+		t.Fatal("Resume: two configs share a ClientSessionCache")
+	}
+}
