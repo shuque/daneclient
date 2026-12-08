@@ -128,7 +128,10 @@ takes a chain. `danecert issue` writes it as `chain.pem`:
       -name dev1.dane-test.huque.com https://localhost:8443/whoami
 
 The client prints the TLS version, cipher suite, whether the server sent
-`dane_clientid` in its CertificateRequest, then the HTTP status and body.
+`dane_clientid` in its CertificateRequest (`dane_clientid_requested:`),
+whether the connection resumed a session (`resumed:`), the
+server-authentication outcome (`server_auth:`), then the HTTP status and
+body.
 `-server-auth` chooses how the server is authenticated: `pkix` (default),
 `dane` (TLSA lookup at `_port._tcp.<host>` through `-resolver`) or
 `insecure`.

@@ -115,8 +115,10 @@ func TestLiveDANETA(t *testing.T) {
 }
 
 // TestLiveResumeEE connects twice with one resuming client config. The
-// second connection must resume the first one's session and be
-// authenticated from it, without a new TLSA lookup.
+// first connection must be a full, authenticated handshake; the second
+// must resume its session (DidResume and AuthResult.Resumed) and be
+// authenticated as the same ClientName. (A live resolver can't show
+// that no TLSA query was sent; TestServerResume checks that.)
 func TestLiveResumeEE(t *testing.T) {
 	res := liveResolver(t)
 	v := liveEnv(t, "EE_NAME", "EE_CERT", "EE_KEY")

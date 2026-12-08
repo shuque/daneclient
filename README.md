@@ -102,12 +102,15 @@ The unit tests need no network access and no DNS setup. DNS is served
 by an in-process fake (`dane/v2/danetest`) and TLS runs over loopback
 TCP.
 
-    go test ./...                       # everything, including the TLS fork
-    go test -race ./daneauth/ ./cmd/... # the glue and tools, with the race detector
+    go test ./...        # everything, including the TLS fork
+    go test -race ./...  # the same, with the race detector
     go vet ./...
 
 The `tls/` package includes the upstream `crypto/tls` test suite, plus
-tests for the `dane_clientid` encoding and handshake behaviour.
+tests for the `dane_clientid` encoding and handshake behaviour, and for
+session resumption (draft section 8.3): the session-state encoding,
+ticket lifetime, expiry and chained tickets. The `daneauth` and `cmd/`
+tests cover resumption end to end.
 
 The **live tests** in `daneauth/live_test.go` run against real published
 TLSA records through a real validating resolver. They are skipped unless
@@ -118,8 +121,11 @@ TLSA records through a real validating resolver. They are skipped unless
     DANECLIENT_LIVE_EE_CERT=$PWD/testcreds/ee/client.crt DANECLIENT_LIVE_EE_KEY=$PWD/testcreds/ee/client.key \
     go test ./daneauth/ -run Live -v
 
-See [docs/testing.md](docs/testing.md#3-live-go-tests) for the full list
-of variables, including the ones for a DANE-TA identity.
+With the EE variables set, this also runs `TestLiveResumeEE`, which
+connects twice and expects the second connection to resume the first
+one's session. See [docs/testing.md](docs/testing.md#3-live-go-tests)
+for the full list of variables, including the ones for a DANE-TA
+identity.
 
 ## Demo programs
 
