@@ -108,6 +108,14 @@ func TestMarshalUnmarshal(t *testing.T) {
 					// data is optional and the length of the
 					// Finished varies across versions.
 					for j := 0; j < len(marshaled); j++ {
+						if ss, ok := m1.(*SessionState); ok && ss.daneClientName != "" &&
+							j == len(marshaled)-(1+len(ss.daneClientName)+8) {
+							// The DANE trailer is optional: the prefix that
+							// drops exactly the trailer is the encoding of
+							// the unbound state, so it parses. Harmless,
+							// because tickets are sealed.
+							continue
+						}
 						if m.unmarshal(marshaled[0:j]) {
 							t.Errorf("#%d unmarshaled a prefix of length %d of %#v", i, j, m1)
 							break
@@ -422,6 +430,9 @@ func (*SessionState) Generate(rand *rand.Rand, size int) reflect.Value {
 		if s.isClient {
 			s.useBy = uint64(rand.Int63())
 			s.ageAdd = uint32(rand.Int63() & math.MaxUint32)
+		} else if rand.Intn(10) > 5 {
+			s.daneClientName = "dev1._device.example.com"
+			s.daneDeadline = uint64(rand.Int63()) | 1
 		}
 	} else {
 		s.curveID = CurveID(rand.Intn(30000) + 1)

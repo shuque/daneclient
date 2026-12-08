@@ -587,3 +587,77 @@ func TestDANEConfigClone(t *testing.T) {
 		t.Fatalf("clone lost fields: %+v", d)
 	}
 }
+
+func daneTestSessionState(name string, deadline uint64) *SessionState {
+	return &SessionState{
+		version:        VersionTLS13,
+		cipherSuite:    TLS_AES_128_GCM_SHA256,
+		createdAt:      1767225000,
+		secret:         []byte{1, 2, 3, 4},
+		daneClientName: name,
+		daneDeadline:   deadline,
+	}
+}
+
+func TestDANESessionStateRoundTrip(t *testing.T) {
+	const name = "dev1._device.example.com"
+	bound, err := daneTestSessionState(name, 1767225600).Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseSessionState(bound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.daneClientName != name || got.daneDeadline != 1767225600 {
+		t.Errorf("bound: got (%q, %d)", got.daneClientName, got.daneDeadline)
+	}
+	unbound, err := daneTestSessionState("", 0).Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = ParseSessionState(unbound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.daneClientName != "" || got.daneDeadline != 0 {
+		t.Errorf("unbound: got (%q, %d)", got.daneClientName, got.daneDeadline)
+	}
+	if !bytes.Equal(bound[:len(bound)-(1+len(name)+8)], unbound) {
+		t.Error("unbound encoding is not the bound encoding minus the trailer")
+	}
+}
+
+func TestDANESessionStateMalformed(t *testing.T) {
+	unbound, err := daneTestSessionState("", 0).Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	trailer := func(name string, deadline uint64) []byte {
+		out := append([]byte(nil), unbound...)
+		out = append(out, byte(len(name)))
+		out = append(out, name...)
+		for i := 7; i >= 0; i-- {
+			out = append(out, byte(deadline>>(8*uint(i))))
+		}
+		return out
+	}
+	bound := trailer("dev1._device.example.com", 1767225600)
+	if want, _ := daneTestSessionState("dev1._device.example.com", 1767225600).Bytes(); !bytes.Equal(bound, want) {
+		t.Fatal("test trailer disagrees with Bytes")
+	}
+	if _, err := ParseSessionState(bound); err != nil {
+		t.Fatalf("valid bound encoding rejected: %v", err)
+	}
+	for name, data := range map[string][]byte{
+		"empty name":    trailer("", 1),
+		"invalid name":  trailer("a..b", 1767225600),
+		"zero deadline": trailer("dev1._device.example.com", 0),
+		"truncated":     bound[:len(bound)-1],
+		"trailing byte": append(append([]byte(nil), bound...), 0),
+	} {
+		if _, err := ParseSessionState(data); err == nil {
+			t.Errorf("%s: ParseSessionState succeeded", name)
+		}
+	}
+}

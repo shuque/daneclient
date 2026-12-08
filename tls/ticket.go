@@ -54,7 +54,18 @@ type SessionState struct {
 	//               };
 	//           };
 	//       };
+	//       select (SessionState.dane_bound) {
+	//           case 0: Empty;
+	//           case 1: struct {
+	//               opaque dane_client_name<1..2^8-1>;
+	//               uint64 dane_deadline;
+	//           };
+	//       };
 	//   } SessionState;
+	//
+	// The DANE trailer is present only when the session is bound to a
+	// dane_clientid ClientName, so an unbound session encodes exactly as in
+	// upstream Go.
 	//
 	// The format can be extended backwards-compatibly by adding new fields at
 	// the end. Otherwise, a new SessionStateType must be used, as different Go
@@ -100,6 +111,12 @@ type SessionState struct {
 
 	// TLS 1.0–1.2 only fields.
 	curveID CurveID
+
+	// DANE client authentication binding (server side, TLS 1.3 only): the
+	// lowercase authenticated ClientName, and the time after which it may no
+	// longer be honored. Both are zero when the session is not bound.
+	daneClientName string
+	daneDeadline   uint64 // seconds since UNIX epoch
 }
 
 // Bytes encodes the session, including any private fields, so that it can be
@@ -171,6 +188,12 @@ func (s *SessionState) Bytes() ([]byte, error) {
 		}
 	} else {
 		b.AddUint16(uint16(s.curveID))
+	}
+	if s.daneClientName != "" {
+		b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) {
+			b.AddBytes([]byte(s.daneClientName))
+		})
+		addUint64(&b, s.daneDeadline)
 	}
 	return b.Bytes()
 }
@@ -289,6 +312,17 @@ func ParseSessionState(data []byte) (*SessionState, error) {
 		if !s.ReadUint16((*uint16)(&ss.curveID)) {
 			return nil, errors.New("tls: invalid session encoding")
 		}
+	}
+	if !s.Empty() {
+		var daneName []byte
+		if !readUint8LengthPrefixed(&s, &daneName) ||
+			!readUint64(&s, &ss.daneDeadline) ||
+			!s.Empty() ||
+			ss.daneDeadline == 0 ||
+			!validClientName(string(daneName)) {
+			return nil, errors.New("tls: invalid session encoding")
+		}
+		ss.daneClientName = string(daneName)
 	}
 	return ss, nil
 }
