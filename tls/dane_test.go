@@ -461,27 +461,252 @@ func TestDANENonLeafIgnored(t *testing.T) {
 	}
 }
 
-func TestDANEResumption(t *testing.T) {
-	cli, srv := daneConfigs(t)
+// daneResumeConfigs returns configs for resumption tests: DANE on, a client
+// session cache keyed by ServerName, and both clocks reading *now, which
+// starts at a whole second inside daneTestCert's validity.
+func daneResumeConfigs(t *testing.T) (cli, srv *Config, now *time.Time) {
+	t.Helper()
+	cli, srv = daneConfigs(t)
 	srv.DANEClientAuth = true
 	cli.DANEClientName = "dev1._device.example.com"
 	cli.ServerName = "server.example.com"
 	cli.ClientSessionCache = NewLRUClientSessionCache(4)
+	clock := time.Unix(time.Now().Unix(), 0)
+	now = &clock
+	cli.Time = func() time.Time { return *now }
+	srv.Time = cli.Time
+	return cli, srv, now
+}
+
+// daneCachedTicket returns the client's cached session, or nil.
+func daneCachedTicket(cli *Config) *SessionState {
+	cs, ok := cli.ClientSessionCache.Get(cli.ServerName)
+	if !ok || cs == nil {
+		return nil
+	}
+	return cs.session
+}
+
+// daneTicketLifetime returns the lifetime of the client's cached ticket,
+// measured from now.
+func daneTicketLifetime(t *testing.T, cli *Config, now time.Time) time.Duration {
+	t.Helper()
+	s := daneCachedTicket(cli)
+	if s == nil {
+		t.Fatal("no ticket cached")
+	}
+	return time.Unix(int64(s.useBy), 0).Sub(now)
+}
+
+func daneRunOK(t *testing.T, cli, srv *Config, what string) daneResult {
+	t.Helper()
+	r := runDANE(t, cli, srv)
+	if r.serverErr != nil || r.clientErr != nil {
+		t.Fatalf("%s: server %v client %v", what, r.serverErr, r.clientErr)
+	}
+	return r
+}
+
+func TestDANEResumption(t *testing.T) {
+	cli, srv, now := daneResumeConfigs(t)
+	cli.DANEClientName = "Dev1._Device.Example.COM"
+	const name = "dev1._device.example.com"
+	var hookName string
+	srv.DANESessionDeadline = func(cs ConnectionState) time.Time {
+		hookName = cs.DANEClientName
+		return now.Add(90700 * time.Millisecond)
+	}
 	var seen []string
 	srv.VerifyConnection = func(cs ConnectionState) error { seen = append(seen, cs.DANEClientName); return nil }
-	r1 := runDANE(t, cli, srv)
-	if r1.serverErr != nil || r1.clientErr != nil || r1.serverState.DANEClientName == "" {
-		t.Fatalf("first: server %v client %v name %q", r1.serverErr, r1.clientErr, r1.serverState.DANEClientName)
+	want := time.Unix(now.Unix()+90, 0)
+
+	r1 := daneRunOK(t, cli, srv, "first")
+	if r1.serverState.DidResume || r1.serverState.DANEClientName != name || hookName != name {
+		t.Fatalf("first: resumed %v, name %q, hook saw %q", r1.serverState.DidResume, r1.serverState.DANEClientName, hookName)
 	}
-	r2 := runDANE(t, cli, srv)
-	if r2.serverErr != nil || r2.clientErr != nil {
-		t.Fatalf("second: server %v client %v", r2.serverErr, r2.clientErr)
+	if !r1.serverState.DANESessionDeadline.Equal(want) {
+		t.Fatalf("first: deadline %v, want %v", r1.serverState.DANESessionDeadline, want)
 	}
+
+	r2 := daneRunOK(t, cli, srv, "second")
 	if !r2.serverState.DidResume {
 		t.Fatal("second connection did not resume")
 	}
-	if r2.serverState.DANEClientName != "" || len(seen) != 2 || seen[1] != "" {
+	if r2.serverState.DANEClientName != name || len(seen) != 2 || seen[1] != name {
 		t.Fatalf("resumed: name %q, VerifyConnection saw %q", r2.serverState.DANEClientName, seen)
+	}
+	if !r2.serverState.DANESessionDeadline.Equal(want) {
+		t.Fatalf("resumed: deadline %v, want %v", r2.serverState.DANESessionDeadline, want)
+	}
+	if !r2.clientState.DidResume || r2.clientState.DANEClientIDRequested {
+		t.Fatalf("client: resumed %v, DANEClientIDRequested %v", r2.clientState.DidResume, r2.clientState.DANEClientIDRequested)
+	}
+}
+
+func TestDANETicketLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		after time.Duration
+		want  time.Duration
+	}{
+		{"90s", 90 * time.Second, 90 * time.Second},
+		{"30 days", 30 * 24 * time.Hour, maxSessionTicketLifetime},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cli, srv, now := daneResumeConfigs(t)
+			srv.DANESessionDeadline = func(ConnectionState) time.Time { return now.Add(tc.after) }
+			daneRunOK(t, cli, srv, "handshake")
+			if got := daneTicketLifetime(t, cli, *now); got != tc.want {
+				t.Fatalf("ticket lifetime %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDANEResumeAfterDeadline(t *testing.T) {
+	cli, srv, now := daneResumeConfigs(t)
+	start := *now
+	srv.DANESessionDeadline = func(ConnectionState) time.Time { return now.Add(60 * time.Second) }
+	var seen []string
+	srv.VerifyConnection = func(cs ConnectionState) error { seen = append(seen, cs.DANEClientName); return nil }
+
+	daneRunOK(t, cli, srv, "first")
+	*now = start.Add(59 * time.Second)
+	r2 := daneRunOK(t, cli, srv, "second")
+	if !r2.serverState.DidResume {
+		t.Fatal("second connection, before the deadline, did not resume")
+	}
+
+	*now = start.Add(60 * time.Second)
+	if daneTicketLifetime(t, cli, *now) < 0 {
+		t.Fatal("client would not offer its ticket")
+	}
+	cli.DANEClientName = "dev2._device.example.com"
+	r3 := daneRunOK(t, cli, srv, "third")
+	if r3.serverState.DidResume || r3.clientState.DidResume {
+		t.Fatal("third connection, at the deadline, resumed")
+	}
+	if !r3.clientState.DANEClientIDRequested {
+		t.Fatal("third connection: CertificateRequest did not carry dane_clientid")
+	}
+	if r3.serverState.DANEClientName != "dev2._device.example.com" || seen[len(seen)-1] != "dev2._device.example.com" {
+		t.Fatalf("third: name %q, VerifyConnection saw %q", r3.serverState.DANEClientName, seen)
+	}
+}
+
+func TestDANEChainedDeadline(t *testing.T) {
+	cli, srv, now := daneResumeConfigs(t)
+	start := *now
+	calls := 0
+	srv.DANESessionDeadline = func(ConnectionState) time.Time { calls++; return now.Add(100 * time.Second) }
+
+	daneRunOK(t, cli, srv, "first")
+	*now = start.Add(10 * time.Second)
+	r2 := daneRunOK(t, cli, srv, "second")
+	if !r2.serverState.DidResume {
+		t.Fatal("second connection did not resume")
+	}
+	if calls != 1 {
+		t.Fatalf("hook called %d times after the resumed connection, want 1", calls)
+	}
+	if got := daneTicketLifetime(t, cli, *now); got != 90*time.Second {
+		t.Fatalf("chained ticket lifetime %v, want 90s", got)
+	}
+	if want := start.Add(100 * time.Second); !r2.serverState.DANESessionDeadline.Equal(want) {
+		t.Fatalf("resumed deadline %v, want %v", r2.serverState.DANESessionDeadline, want)
+	}
+
+	*now = start.Add(100 * time.Second)
+	r3 := daneRunOK(t, cli, srv, "third")
+	if r3.serverState.DidResume {
+		t.Fatal("third connection, at the original deadline, resumed")
+	}
+}
+
+func TestDANENoTicketWithoutDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hook func(now time.Time) func(ConnectionState) time.Time
+	}{
+		{"nil hook", func(time.Time) func(ConnectionState) time.Time { return nil }},
+		{"zero time", func(time.Time) func(ConnectionState) time.Time {
+			return func(ConnectionState) time.Time { return time.Time{} }
+		}},
+		{"past", func(now time.Time) func(ConnectionState) time.Time {
+			return func(ConnectionState) time.Time { return now.Add(-time.Second) }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cli, srv, now := daneResumeConfigs(t)
+			srv.DANESessionDeadline = tc.hook(*now)
+			r := daneRunOK(t, cli, srv, "handshake")
+			if r.serverState.DANEClientName == "" {
+				t.Fatal("no ClientName on the full handshake")
+			}
+			if !r.serverState.DANESessionDeadline.IsZero() {
+				t.Fatalf("deadline %v with no ticket", r.serverState.DANESessionDeadline)
+			}
+			if daneCachedTicket(cli) != nil {
+				t.Fatal("ticket issued without a deadline")
+			}
+		})
+	}
+
+	t.Run("no ClientName", func(t *testing.T) {
+		cli, srv, _ := daneResumeConfigs(t)
+		cli.DANEClientName = ""
+		srv.ClientAuth = RequestClientCert
+		daneRunOK(t, cli, srv, "first")
+		if daneCachedTicket(cli) == nil {
+			t.Fatal("no ordinary ticket without a ClientName")
+		}
+		r2 := daneRunOK(t, cli, srv, "second")
+		if !r2.serverState.DidResume || r2.serverState.DANEClientName != "" || !r2.serverState.DANESessionDeadline.IsZero() {
+			t.Fatalf("second: resumed %v, name %q, deadline %v", r2.serverState.DidResume, r2.serverState.DANEClientName, r2.serverState.DANESessionDeadline)
+		}
+	})
+}
+
+func TestDANETicketDeadlineTooClose(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start time.Duration // clock offset from the whole second at the handshake
+		after time.Duration // deadline offset from the whole second
+	}{
+		{"500ms", 0, 500 * time.Millisecond},
+		{"whole second, 800ms away", 200 * time.Millisecond, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cli, srv, now := daneResumeConfigs(t)
+			deadline := now.Add(tc.after)
+			*now = now.Add(tc.start)
+			srv.DANESessionDeadline = func(ConnectionState) time.Time { return deadline }
+			// The client ignores a zero lifetime, so look at the server too.
+			wrapped := 0
+			srv.WrapSession = func(cs ConnectionState, ss *SessionState) ([]byte, error) {
+				wrapped++
+				return srv.EncryptTicket(cs, ss)
+			}
+			daneRunOK(t, cli, srv, "handshake")
+			if wrapped != 0 || daneCachedTicket(cli) != nil {
+				t.Fatalf("ticket issued with under a second left (wrapped %d)", wrapped)
+			}
+		})
+	}
+}
+
+func TestDANEBoundTicketWithoutDANEClientAuth(t *testing.T) {
+	cli, srv, now := daneResumeConfigs(t)
+	srv.DANESessionDeadline = func(ConnectionState) time.Time { return now.Add(time.Hour) }
+	daneRunOK(t, cli, srv, "first")
+	if daneCachedTicket(cli) == nil {
+		t.Fatal("no bound ticket")
+	}
+	srv.DANEClientAuth = false
+	srv.ClientAuth = RequestClientCert
+	r2 := daneRunOK(t, cli, srv, "second")
+	if r2.serverState.DidResume {
+		t.Fatal("DANE-bound ticket redeemed without DANEClientAuth")
 	}
 }
 
@@ -581,9 +806,10 @@ func TestDANESetClientIDEmptyCert(t *testing.T) {
 }
 
 func TestDANEConfigClone(t *testing.T) {
-	c := &Config{DANEClientAuth: true, DANEClientName: "x._y.example.com", testingForceDANEExt: true, testingDANEInCH: true, testingDANEInCH2: true, testingDANEServerExt: 5}
+	c := &Config{DANEClientAuth: true, DANEClientName: "x._y.example.com", testingForceDANEExt: true, testingDANEInCH: true, testingDANEInCH2: true, testingDANEServerExt: 5,
+		DANESessionDeadline: func(ConnectionState) time.Time { return time.Time{} }}
 	d := c.Clone()
-	if !d.DANEClientAuth || d.DANEClientName != c.DANEClientName || !d.testingForceDANEExt || !d.testingDANEInCH || !d.testingDANEInCH2 || d.testingDANEServerExt != 5 {
+	if !d.DANEClientAuth || d.DANEClientName != c.DANEClientName || !d.testingForceDANEExt || !d.testingDANEInCH || !d.testingDANEInCH2 || d.testingDANEServerExt != 5 || d.DANESessionDeadline == nil {
 		t.Fatalf("clone lost fields: %+v", d)
 	}
 }

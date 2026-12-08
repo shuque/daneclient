@@ -387,6 +387,18 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
 			continue
 		}
 
+		// A ticket bound to a dane_clientid ClientName is valid only until
+		// its deadline (draft-ietf-dance-client-auth section 8.3), and only
+		// on a server that does DANE client authentication.
+		if sessionState.daneClientName != "" {
+			if !c.config.DANEClientAuth {
+				continue
+			}
+			if !c.config.time().Before(time.Unix(int64(sessionState.daneDeadline), 0)) {
+				continue
+			}
+		}
+
 		if c.quic != nil && c.quic.enableSessionEvents {
 			if err := c.quicResumeSession(sessionState); err != nil {
 				return err
@@ -433,6 +445,10 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
 		c.ocspResponse = sessionState.ocspResponse
 		c.scts = sessionState.scts
 		c.verifiedChains = sessionState.verifiedChains
+		if sessionState.daneClientName != "" {
+			c.daneClientName = sessionState.daneClientName
+			c.daneDeadline = time.Unix(int64(sessionState.daneDeadline), 0)
+		}
 
 		hs.hello.selectedIdentityPresent = true
 		hs.hello.selectedIdentity = uint16(i)
@@ -997,6 +1013,34 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 	psk := tls13.ExpandLabel(suite.hash.New, c.resumptionSecret, "resumption",
 		nil, suite.hash.Size())
 
+	// A ticket on a connection with a dane_clientid ClientName is bound to
+	// it until a deadline (draft-ietf-dance-client-auth section 8.3): from
+	// the DANESessionDeadline hook on a full handshake, or inherited on a
+	// resumed connection, so chained tickets don't extend it. The lifetime
+	// doesn't run past the deadline. With no usable deadline, no ticket.
+	lifetime := maxSessionTicketLifetime
+	var daneDeadline time.Time
+	if c.daneClientName != "" {
+		now := c.config.time()
+		if c.didResume {
+			daneDeadline = c.daneDeadline
+		} else {
+			if c.config.DANESessionDeadline == nil {
+				return nil
+			}
+			d := c.config.DANESessionDeadline(c.connectionStateLocked())
+			daneDeadline = time.Unix(d.Unix(), 0)
+		}
+		if !daneDeadline.After(now) {
+			return nil
+		}
+		lifetime = min(lifetime, daneDeadline.Sub(now)).Truncate(time.Second)
+		if lifetime < time.Second {
+			return nil
+		}
+		c.daneDeadline = daneDeadline
+	}
+
 	m := new(newSessionTicketMsgTLS13)
 	m.daneClientID = c.config.testingDANEServerExt&daneHookNewSessionTicket != 0
 
@@ -1004,6 +1048,10 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 	state.secret = psk
 	state.EarlyData = earlyData
 	state.Extra = extra
+	if c.daneClientName != "" {
+		state.daneClientName = c.daneClientName
+		state.daneDeadline = uint64(daneDeadline.Unix())
+	}
 	if c.config.WrapSession != nil {
 		var err error
 		m.label, err = c.config.WrapSession(c.connectionStateLocked(), state)
@@ -1021,7 +1069,7 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 			return err
 		}
 	}
-	m.lifetime = uint32(maxSessionTicketLifetime / time.Second)
+	m.lifetime = uint32(lifetime / time.Second)
 
 	// ticket_age_add is a random 32-bit value. See RFC 8446, section 4.6.1
 	// The value is not stored anywhere; we never need to check the ticket age

@@ -122,8 +122,9 @@ type Conn struct {
 
 	tmp [16]byte
 
-	daneClientName        string // server: ClientName from dane_clientid
-	daneClientIDRequested bool   // client: server CR advertised dane_clientid
+	daneClientName        string    // server: ClientName from dane_clientid, or bound to the PSK
+	daneDeadline          time.Time // server: deadline bound to this connection's tickets; zero if none
+	daneClientIDRequested bool      // client: server CR advertised dane_clientid
 }
 
 // Access to net.Conn methods.
@@ -1652,6 +1653,7 @@ func (c *Conn) connectionStateLocked() ConnectionState {
 	}
 	state.ECHAccepted = c.echAccepted
 	state.DANEClientName = c.daneClientName
+	state.DANESessionDeadline = c.daneDeadline
 	state.DANEClientIDRequested = c.daneClientIDRequested
 	return state
 }

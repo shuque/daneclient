@@ -16,6 +16,10 @@ go1.27.4 darwin/arm64
 3. `dane_clientid` (ExtensionType 63, draft-ietf-dance-client-auth): wire
    encoding in CertificateRequest and Certificate (leaf entry), then the
    handshake behaviour and public API below.
+4. Session resumption with `dane_clientid` (draft section 8.3): the
+   ClientName and a deadline are carried in TLS 1.3 server session state,
+   restored on resumption and enforced when a ticket is issued or redeemed
+   (see "Session resumption" under Departures).
 
 ## Shims
 
@@ -86,9 +90,12 @@ Beyond the de-internalization above, all in TLS 1.3 except the VerifyConnection 
 `dane.go`; each upstream file has only small hooks.
 
 - Public API: `Config.DANEClientAuth`, `Config.DANEClientName`,
+  `Config.DANESessionDeadline` (server hook),
   `ConnectionState.DANEClientName` (server; set before `VerifyConnection`
-  runs) and `ConnectionState.DANEClientIDRequested` (client). `Config.Clone`
-  copies both `Config` fields.
+  runs, and restored from the PSK on resumption),
+  `ConnectionState.DANESessionDeadline` (server) and
+  `ConnectionState.DANEClientIDRequested` (client). `Config.Clone` copies
+  the three `Config` fields.
 - Server, TLS 1.3, client certificate requested, `DANEClientAuth`: the
   CertificateRequest carries an empty dane_clientid.
 - Server: dane_clientid in a ClientHello (even when `DANEClientAuth` is false), including the second ClientHello
@@ -122,14 +129,59 @@ Beyond the de-internalization above, all in TLS 1.3 except the VerifyConnection 
   `errors.AsType[AlertError]`) selects the alert sent; otherwise
   `bad_certificate` as upstream. Non-fatal alerts (close_notify,
   user_canceled, no_renegotiation) are replaced by `bad_certificate`.
+- Session resumption (draft section 8.3), TLS 1.3 server only. No wire
+  change except the value of `ticket_lifetime`.
+  - Encoding: `SessionState` has private fields `daneClientName`
+    (lowercase; `""` means unbound) and `daneDeadline` (UNIX seconds).
+    `Bytes()` appends `opaque dane_client_name<1..2^8-1>; uint64
+    dane_deadline` after the upstream fields, only for a bound state, so an
+    unbound state (every non-DANE connection, and the OpenSSL replay
+    goldens) encodes byte-for-byte as upstream. `ParseSessionState` reads
+    the trailer if bytes remain, and rejects an empty or invalid name, a
+    zero deadline, truncation or trailing bytes.
+  - Hook: `Config.DANESessionDeadline func(ConnectionState) time.Time` is
+    called by `sendSessionTicket` (shared by TCP and
+    `QUICConn.SendSessionTicket`) on a full handshake with a ClientName. Its
+    value is rounded down to the second at once. A nil hook, or a rounded
+    value not after now, means no ticket (and no error). On a resumed
+    connection with a ClientName the inherited deadline is used and the
+    hook is not called, so chained tickets never extend it. The deadline is
+    exposed as `ConnectionState.DANESessionDeadline` (set before
+    `WrapSession` is called, so it sees the final state).
+  - Lifetime: for a bound ticket, `ticket_lifetime = min(7 days, deadline -
+    now)`, truncated to whole seconds; under one second, no ticket.
+    Connections with no ClientName keep upstream's 7 days.
+  - Redemption (`checkForResumption`): two skips (`continue`) next to
+    upstream's, before `quicResumeSession` and the binder check: a bound
+    state at or past its deadline, and a bound state on a server without
+    `DANEClientAuth` (like upstream's skip of a ticket with client
+    certificates under `NoClientCert`). No alert; with no other identity
+    accepted, it is a full handshake with a fresh CertificateRequest. On
+    acceptance the ClientName and deadline are restored next to
+    `peerCertificates`, so `VerifyConnection` sees them.
+  - Upstream's check of the stored leaf's `NotAfter` still applies, so an
+    expired DANE-EE certificate falls back to a full handshake. RFC 7671
+    ignores DANE-EE expiry, so this is conservative and harmless; it is
+    left unchanged.
+  - 0-RTT is supported, as upstream, only over QUIC; there a bound ticket
+    is issued under the same rules, and early data is attributed to the
+    bound ClientName.
 - Unexported test hooks on `Config`: `testingForceDANEExt` (client sends the
   extension on the leaf with exactly `DANEClientName`, even if empty or not
   requested) and `testingDANEInCH` (client adds extension 63 to its
   ClientHello) and `testingDANEInCH2` (only in the second ClientHello). All
   are copied by `Clone`.
 
-Modified upstream test: `tls_test.go` `TestCloneNonFuncFields` lists the new
-Config fields (`DANEClientAuth`, `DANEClientName` and the unexported hooks).
+Modified upstream tests:
+- `tls_test.go`: `TestCloneNonFuncFields` lists the new Config fields
+  (`DANEClientAuth`, `DANEClientName`, `DANESessionDeadline` and the
+  unexported hooks), and `TestCloneFuncFields` checks that
+  `DANESessionDeadline` is cloned.
+- `handshake_messages_test.go`: `SessionState.Generate` also produces
+  DANE-bound server states, and `TestMarshalUnmarshal`'s no-prefix-parses
+  check exempts the one prefix of a bound state that drops exactly the
+  DANE trailer (it parses as the unbound state; harmless, since tickets
+  are sealed).
 
 ## Known limitations
 
@@ -142,9 +194,8 @@ Config fields (`DANEClientAuth`, `DANEClientName` and the unexported hooks).
 - `certificates_test.go` is left as upstream, which is not gofmt-clean
   (`TestGenerateCertificates` compares it byte-for-byte with generated
   output).
-- ClientName is not stored in session tickets. On a resumed connection
-  `DANEClientName` is `""`. Callers needing DANE client auth must disable
-  resumption (`SessionTicketsDisabled`). Open spec question; see `Design.md` at the repository root.
+- No post-handshake authentication (draft section 8.4); Go has none.
+- No 0-RTT over TCP (as upstream); early data exists only over QUIC.
 - Under `GODEBUG=fips140=only`, AES-GCM cipher suites panic, because public
   `cipher.NewGCM` returns an error there and the fork has no FIPS-only path.
 - The godebug stub also ignores `//go:debug` directives and the consumer's

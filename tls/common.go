@@ -326,9 +326,17 @@ type ConnectionState struct {
 	// client's dane_clientid extension, converted to lowercase (DNS names
 	// compare case-insensitively), or "" if there was none. It is set
 	// before VerifyConnection runs. It is unauthenticated until the caller
-	// has verified it. It is always "" on a client, on TLS 1.2, and on
-	// resumed connections.
+	// has verified it. On a resumed connection it is the ClientName bound to
+	// the resumption PSK (draft section 8.3), or "" if the PSK was not
+	// bound to one. It is always "" on a client and on TLS 1.2.
 	DANEClientName string
+
+	// DANESessionDeadline is, on a TLS 1.3 server, the deadline bound to
+	// session tickets on this connection (see [Config.DANESessionDeadline]).
+	// On a full handshake it is the value the hook returned, rounded down
+	// to the second, if a ticket was issued. On a resumed connection it is
+	// the deadline inherited from the PSK. Otherwise it is the zero time.
+	DANESessionDeadline time.Time
 
 	// DANEClientIDRequested is, on a client, whether the server's
 	// CertificateRequest advertised dane_clientid. It is always false on
@@ -717,9 +725,12 @@ type Config struct {
 	// error returned from VerifyConnection that wraps an [AlertError] selects
 	// the alert sent.
 	//
-	// On a resumed connection no CertificateRequest is sent, so
-	// ConnectionState.DANEClientName is "". Callers that require DANE client
-	// authentication must set SessionTicketsDisabled.
+	// On a resumed connection no CertificateRequest is sent.
+	// ConnectionState.DANEClientName is then the ClientName bound to the
+	// PSK when the ticket was issued (see DANESessionDeadline), and
+	// VerifyConnection sees it. A ticket bound to a ClientName is declined
+	// at or after its deadline, and by a server without DANEClientAuth,
+	// which gives a full handshake.
 	DANEClientAuth bool
 
 	// DANEClientName, if set on a client, is sent as the ClientName in the
@@ -729,6 +740,14 @@ type Config struct {
 	// 255 octets, so that malformed names can be sent deliberately in
 	// interoperability tests.
 	DANEClientName string
+
+	// DANESessionDeadline, on a TLS 1.3 server with DANEClientAuth, is
+	// called when a session ticket is issued on a full handshake in which
+	// the client sent a ClientName. It returns the time until which a
+	// resumption with that ticket may be treated as authenticated as that
+	// ClientName (draft section 8.3). A zero or past time, or a nil hook,
+	// means no ticket is issued for the connection.
+	DANESessionDeadline func(ConnectionState) time.Time
 
 	// Test hooks: testingForceDANEExt makes a client send dane_clientid
 	// (with DANEClientName, possibly empty) on the leaf even if the
@@ -1073,6 +1092,7 @@ func (c *Config) Clone() *Config {
 		VerifyConnection:                    c.VerifyConnection,
 		DANEClientAuth:                      c.DANEClientAuth,
 		DANEClientName:                      c.DANEClientName,
+		DANESessionDeadline:                 c.DANESessionDeadline,
 		testingForceDANEExt:                 c.testingForceDANEExt,
 		testingDANEInCH:                     c.testingDANEInCH,
 		testingDANEInCH2:                    c.testingDANEInCH2,
